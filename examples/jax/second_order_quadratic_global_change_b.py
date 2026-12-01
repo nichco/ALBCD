@@ -12,24 +12,26 @@ wrong model for S. This script ("Change B") replaces it with the m x m curvature
 measure directly, so the local constraints are accounted for inside the solves:
 
     If x minimizes L_mu(., y), then (x, v) with v = y + mu phi is a KKT pair of
-    min f s.t. phi(x) = u (and the blocks' local constraints), u = phi(x). So every converged inner
-    loop gives a sample (phi, v) of a fixed, mu-independent map v(phi), and the multipliers of the
-    original problem are v(0). The update extrapolates to phi = 0 with the multisecant model
-    through the last few samples,
+    min f s.t. phi(x) = u (and the blocks' local constraints), u = phi(x). So v = -grad p(u),
+    where p(u) is the optimal value of that problem: every converged inner loop gives a sample
+    (phi, v) of a fixed, mu-independent map, and the multipliers of the original problem are
+    v(0). The update is the Newton step on that map toward phi = 0,
 
-        y  <-  v + delta,     delta = -dV gamma,     gamma = argmin || phi - dPhi gamma ||,
+        y  <-  v + delta,     delta = A phi,     A = SR1 approximation of grad^2 p = -dv/dphi,
 
-    where the columns of dPhi and dV are differences of successive samples. With an exact secant
-    this is y - (dphi/dy)^-1 phi, the same dual Newton step as the original with q = 0.
-    Directions the samples have not explored get delta = 0, ALBCD's first-order update.
+    with A updated from the pairs (s, y) = (phi_k - phi_{k-1}, -(v_k - v_{k-1})) of successive
+    samples. With an exact A this is y - (dphi/dy)^-1 phi, the same dual Newton step as the
+    original with q = 0. A approximates grad^2 p rather than dv/dphi because SciPy's first
+    scaling is positive and grad^2 p is positive definite near a solution, so directions no pair
+    has explored start with curvature of the right sign.
 
 What goes with B: the inexactness correction P^T B^-1 q and the theta acceptance test (it scores
 the trial point x + du, du = -B^-1 (q + P dl)) both need an x-space model, so both are dropped,
-and with them the SR1 approximation, the gradient() call after every solve, and the JAX phi
-function and its Jacobian. The step now uses only what solve() returns. Since the step is only
-valid where x minimizes L_mu, these safeguards replace the theta test:
+and with them the gradient() call after every solve and the JAX phi function and its Jacobian.
+The step now uses only what solve() returns. Since the step is only valid where x minimizes L_mu,
+these safeguards replace the theta test:
 
-    gate   A sample is recorded, and a step taken, only if the inner loop ended with
+    gate   A pair is recorded, and a step taken, only if the inner loop ended with
            optimality <= opt_tol * max(1, gate * feas / feas_tol). gate = kappa (default) accepts
            every inner loop that met its own tolerance; gate = 0 asks for the final opt_tol.
     cap    The step is taken only if ||delta|| <= cap * ||mu * phi||.
@@ -44,6 +46,7 @@ the iterates.
 import time
 from collections import defaultdict
 import numpy as np
+from scipy.optimize import SR1
 import modopt as mo
 import jax
 jax.config.update("jax_enable_x64", True) # jax defaults to float32
@@ -55,7 +58,7 @@ warnings.filterwarnings("ignore")
 
 
 class SecondOrderALBCD():
-    """ALBCD with a dual-secant second-order multiplier update (Change B of the standalone
+    """ALBCD with a dual-secant (SR1) second-order multiplier update (Change B of the standalone
     SecondOrderALBCD in second_order_quadratic_global.py). Standalone: not albcd's class.
 
     Parameters
@@ -66,17 +69,15 @@ class SecondOrderALBCD():
         Initial design vector.
     mu0 : array_like
         Initial penalty parameters, one per coupling constraint.
-    memory : int
-        Secant pairs kept.
     gate : float
-        Inner-loop exactness required for a sample (see the module docstring); defaults to kappa.
+        Inner-loop exactness required for a pair (see the module docstring); defaults to kappa.
     cap : float
         Largest step accepted, relative to the first-order step mu * phi.
     """
 
     def __init__(self, subproblems, x0, mu0, max_mu=1e3, rho=1.2, tau=0.5, feas_tol=1e-3,
                  opt_tol=1e-4, max_y=1e6, max_outer_iter=100, max_inner_iter=100, kappa=10.0,
-                 memory=5, gate=None, cap=2.0, verbose=True):
+                 gate=None, cap=2.0, verbose=True):
         self.subproblems = subproblems
         self.x = np.array(x0, dtype=float)
         self.mu = np.array(mu0, dtype=float)
@@ -92,7 +93,6 @@ class SecondOrderALBCD():
         self.max_outer_iter = max_outer_iter
         self.max_inner_iter = max_inner_iter
         self.kappa = kappa
-        self.memory = memory
         self.gate = kappa if gate is None else gate
         self.cap = cap
         self.verbose = verbose
@@ -101,7 +101,9 @@ class SecondOrderALBCD():
         self.history = defaultdict(list)
         self.history["x"].append(self.x.copy())
 
-        self._samples = [] # (phi, v) of the latest outer iterations that passed the gate
+        self.dual = SR1() # approximation of grad^2 p = -dv/dphi
+        self.dual.initialize(self.mu.size, 'hess')
+        self._last = None  # (phi, v) of the latest outer iteration that passed the gate
         self._saved = None # state to return to if the latest second-order step fails
         self._wait = 0     # outer iterations left before the next second-order step
         self._backoff = 0
@@ -127,27 +129,25 @@ class SecondOrderALBCD():
                 return saved["y"], True
             self._backoff = 0
 
-        # dual secant step: extrapolate the samples (phi, v) to phi = 0
-        delta = np.zeros_like(v)
+        y_new = v
         if self.history["optimality"][-1] <= self.opt_tol * max(1.0, self.gate * feas / self.feas_tol):
-            self._samples = (self._samples + [(phi.copy(), v.copy())])[-(self.memory + 1):]
-            if self._wait > 0:
-                self._wait -= 1
-            elif len(self._samples) > 1:
-                dPhi = np.diff([p for p, _ in self._samples], axis=0).T
-                dV = np.diff([w for _, w in self._samples], axis=0).T
-                delta = -dV @ np.linalg.lstsq(dPhi, phi, rcond=None)[0]
-                if not (np.all(np.isfinite(delta)) and np.linalg.norm(delta) <= self.cap * np.linalg.norm(self.mu * phi)):
-                    self._log(f'      step rejected: |delta| {np.linalg.norm(delta):.3e} > {self.cap} * |mu phi|, '
-                              f'first-order multiplier update')
-                    delta = np.zeros_like(v)
+            if self._last is not None:
+                self.dual.update(phi - self._last[0], self._last[1] - v)
+                if self._wait > 0:
+                    self._wait -= 1
+                else:
+                    delta = self.dual.dot(phi)
+                    if np.linalg.norm(delta) <= self.cap * np.linalg.norm(self.mu * phi): # False for NaN
+                        self._saved = dict(x=self.x.copy(), data=dict(self.data), phi=phi.copy(),
+                                           y=np.clip(v, -self.max_y, self.max_y), feas=feas)
+                        y_new = v + delta
+                    else:
+                        self._log(f'      step rejected: |delta| {np.linalg.norm(delta):.3e} > {self.cap} * |mu phi|, '
+                                  f'first-order multiplier update')
+            self._last = (phi.copy(), v.copy())
 
-        y_first = np.clip(v, -self.max_y, self.max_y)
-        second_order = bool(np.any(delta != 0))
-        if second_order:
-            self._saved = dict(x=self.x.copy(), data=dict(self.data), phi=phi.copy(), y=y_first, feas=feas)
-        self.history["update"].append("second_order" if second_order else "first_order")
-        return np.clip(v + delta, -self.max_y, self.max_y), False
+        self.history["update"].append("first_order" if self._saved is None else "second_order")
+        return np.clip(y_new, -self.max_y, self.max_y), False
 
     def update_mu(self, phi_old):
         grow = np.abs(self.phi) > np.maximum(self.tau * np.abs(phi_old), self.feas_tol)
