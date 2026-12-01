@@ -1,25 +1,9 @@
-# Distribution Statement A. Approved for public release: distribution is unlimited. Approved AFRL-2026-1671 28-09-2026.
-
-"""Consensus form of min x1^2 + x2^2 - 1.5 x1 x2  s.t.  x1^2 + x2^2 >= 0.25, solved with QNALBCD.
-
-Each block owns a copy of (x1, x2) and handles the circle constraint locally; the
-coupling constraints force the two copies to agree.
-
-QNALBCD is ALBCD (a block coordinate descent inner loop, then a multiplier update and ALBCD's
-penalty update) with the multiplier update replaced by a combined primal-dual Newton step; when
-the step is rejected, the iteration is ALBCD's. QNALBCD never touches the local constraints: the Newton step
-sees only the objective and the coupling constraints, and the circle reaches it only
-through the blocks' gradient() (each block's residual includes its constraint term).
-
-Gradients and Hessians come from JAX. Run this file to solve the problem and plot the iterates.
-"""
-
 import time
 from collections import defaultdict
 import numpy as np
 import modopt as mo
 import jax
-jax.config.update("jax_enable_x64", True) # jax defaults to float32
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from albcd import Subproblem

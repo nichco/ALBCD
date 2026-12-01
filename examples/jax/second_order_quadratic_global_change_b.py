@@ -1,55 +1,10 @@
-"""Quadratic objective with a nonlinear equality coupling two blocks, solved with ALBCD and a
-second-order multiplier update whose curvature comes from a dual secant:
-
-    min x1^2 + x2^2 - 1.5 x1 x2  s.t.  x1^2 + x2^2 = 0.25
-
-Block 1 owns x1 and block 2 owns x2. Same problem and blocks as second_order_quadratic_global.py.
-
-That script takes the multiplier part of a primal-dual Newton step, dl = S^-1 (P^T B^-1 q - phi)
-with S = -P^T B^-1 P, where B is a quasi-Newton approximation of the Hessian of the augmented
-Lagrangian over all of x. With local constraints or bounds in the blocks, B over all of x is the
-wrong model for S. This script ("Change B") replaces it with the m x m curvature the block solves
-measure directly, so the local constraints are accounted for inside the solves:
-
-    If x minimizes L_mu(., y), then (x, v) with v = y + mu phi is a KKT pair of
-    min f s.t. phi(x) = u (and the blocks' local constraints), u = phi(x). So v = -grad p(u),
-    where p(u) is the optimal value of that problem: every converged inner loop gives a sample
-    (phi, v) of a fixed, mu-independent map, and the multipliers of the original problem are
-    v(0). The update is the Newton step on that map toward phi = 0,
-
-        y  <-  v + delta,     delta = A phi,     A = SR1 approximation of grad^2 p = -dv/dphi,
-
-    with A updated from the pairs (s, y) = (phi_k - phi_{k-1}, -(v_k - v_{k-1})) of successive
-    samples. With an exact A this is y - (dphi/dy)^-1 phi, the same dual Newton step as the
-    original with q = 0. A approximates grad^2 p rather than dv/dphi because SciPy's first
-    scaling is positive and grad^2 p is positive definite near a solution, so directions no pair
-    has explored start with curvature of the right sign.
-
-What goes with B: the inexactness correction P^T B^-1 q and the theta acceptance test (it scores
-the trial point x + du, du = -B^-1 (q + P dl)) both need an x-space model, so both are dropped,
-and with them the gradient() call after every solve and the JAX phi function and its Jacobian.
-The step now uses only what solve() returns. Since the step is only valid where x minimizes L_mu,
-these safeguards replace the theta test:
-
-    gate   A pair is recorded, and a step taken, only if the inner loop ended with
-           optimality <= opt_tol * max(1, gate * feas / feas_tol). gate = kappa (default) accepts
-           every inner loop that met its own tolerance; gate = 0 asks for the final opt_tol.
-    cap    The step is taken only if ||delta|| <= cap * ||mu * phi||.
-    undo   If the next inner loop ends with a larger violation, x, data, phi and y return to what
-           the first-order update would have left, mu is not updated for that iteration, and the
-           next steps are postponed (1, 2, 4, ... outer iterations).
-
-The inner loop and the penalty update are ALBCD's. Run this file to solve the problem and plot
-the iterates.
-"""
-
 import time
 from collections import defaultdict
 import numpy as np
 from scipy.optimize import SR1
 import modopt as mo
 import jax
-jax.config.update("jax_enable_x64", True) # jax defaults to float32
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from albcd import Subproblem

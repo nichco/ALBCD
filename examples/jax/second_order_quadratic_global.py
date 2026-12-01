@@ -1,29 +1,11 @@
 # Distribution Statement A. Approved for public release: distribution is unlimited. Approved AFRL-2026-1671 28-09-2026.
-
-"""Quadratic objective with a nonlinear equality coupling two blocks, solved with ALBCD and a
-second-order multiplier update:
-
-    min x1^2 + x2^2 - 1.5 x1 x2  s.t.  x1^2 + x2^2 = 0.25
-
-Block 1 owns x1 and block 2 owns x2. Same problem as qnalbcd_quadratic_global.py (the equality
-form of quadratic_global_circle.py: no slack, no bounds, no local constraints).
-
-The method is standard ALBCD (an inexact block coordinate descent inner loop, then a multiplier
-update and ALBCD's penalty update), with the first-order update y <- y + mu phi replaced by the
-multiplier part of the Newton step used in qnalbcd_quadratic_global.py. x is not updated by the step.
-
-The Hessian of the augmented Lagrangian in that step is a SciPy quasi-Newton approximation (SR1 by
-default), updated from secant pairs between consecutive iterates of the inner loop, one per
-subproblem solve. Gradients come from JAX. Run this file to solve the problem and plot the iterates.
-"""
-
 import time
 from collections import defaultdict
 import numpy as np
 from scipy.optimize import SR1, BFGS
 import modopt as mo
 import jax
-jax.config.update("jax_enable_x64", True) # jax defaults to float32
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from albcd import Subproblem
