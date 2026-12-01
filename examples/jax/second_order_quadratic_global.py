@@ -12,12 +12,15 @@ The method is standard ALBCD (an inexact block coordinate descent inner loop, th
 update and ALBCD's penalty update), with the first-order update y <- y + mu phi replaced by the
 multiplier part of the Newton step used in qnalbcd_quadratic_global.py. x is not updated by the step.
 
-Gradients and Hessians come from JAX. Run this file to solve the problem and plot the iterates.
+The Hessian of the augmented Lagrangian in that step is a SciPy quasi-Newton approximation (SR1 by
+default), updated from secant pairs between consecutive iterates of the inner loop, one per
+subproblem solve. Gradients come from JAX. Run this file to solve the problem and plot the iterates.
 """
 
 import time
 from collections import defaultdict
 import numpy as np
+from scipy.optimize import SR1, BFGS
 import modopt as mo
 import jax
 jax.config.update("jax_enable_x64", True) # jax defaults to float32
@@ -38,10 +41,17 @@ class SecondOrderALBCD():
         [P^T 0] [dl] = - [phi],      dl = S^-1 (P^T B^-1 q - phi),   S = -P^T B^-1 P,
 
     and du is discarded. L is the augmented Lagrangian f + y^T phi + 1/2 sum(mu phi^2). q = grad_u L
-    at the current x, assembled from the blocks' gradient(). B = Hessian of L, with each eigenvalue
-    replaced by its absolute value, floored at eig_tol * max|eigenvalue|, so that it is positive
-    definite (B is unchanged where it is already positive definite). P is the transposed Jacobian
-    of phi.
+    at the current x, assembled from the blocks' gradient(). B = quasi-Newton approximation of the
+    Hessian of L, with each eigenvalue replaced by its absolute value, floored at
+    eig_tol * max|eigenvalue|, so that it is positive definite (B is unchanged where it is already
+    positive definite). P is the transposed Jacobian of phi.
+
+    B is updated only from the iterates the subproblem solves produce: after every solve, with
+    s = x_new - x_old and g = grad_u L assembled from the blocks' gradient(), the pair
+    (s, g(x_new) - g(x_old)) goes to hess_approx.update(). Both gradients use the current y and mu;
+    after a multiplier or penalty update, g(x_old) is re-evaluated at the current x before the next
+    pair. The approximation carries over between outer iterations. A solve that moves only one block
+    still gives a full column of curvature, since g covers all blocks.
 
     globalization() accepts y + dl if the full Newton step (du, dl) it came from reduces
     theta = max(|blocks' gradient() at zero penalty|, |phi|) by the factor accept; otherwise y takes
@@ -65,15 +75,20 @@ class SecondOrderALBCD():
         JAX function of the full x: the objective.
     phi : callable
         JAX function of the full x: the coupling constraints.
+    hess_approx : scipy.optimize.HessianUpdateStrategy, optional
+        Quasi-Newton approximation of the Hessian of L, e.g. SR1() (default) or BFGS().
     """
 
     def __init__(self, subproblems, x0, mu0, f, phi, max_mu=1e3, rho=1.2, tau=0.5, feas_tol=1e-3,
                  opt_tol=1e-4, max_y=1e6, max_outer_iter=100, max_inner_iter=100, kappa=10.0,
-                 eig_tol=1e-6, accept=0.9, verbose=True):
+                 eig_tol=1e-6, accept=0.9, hess_approx=None, verbose=True):
         self.subproblems = subproblems
         self.x = np.array(x0, dtype=float)
         self.mu = np.array(mu0, dtype=float)
         self.y = np.zeros_like(self.mu)
+        self.hess_approx = SR1() if hess_approx is None else hess_approx
+        self.hess_approx.initialize(self.x.size, 'hess')
+        self.g = None # grad_u L at self.x for the current y, mu; None after y or mu changes
         self.f = f
         self.phi_fun = phi
         self.phi = None
@@ -98,23 +113,23 @@ class SecondOrderALBCD():
     def _log(self, msg):
         if self.verbose: print(msg)
 
-    def lagrangian(self, x, y):
-        phi = self.phi_fun(x)
-        return self.f(x) + y @ phi + 0.5 * jnp.sum(self.mu * phi**2)
+    def gradient(self, x):
+        """grad_u L at x for the current y, mu, assembled from the blocks' gradient()."""
+        g = np.zeros(self.x.size)
+        for sub in self.subproblems:
+            g[sub.index] = sub.gradient(x, self.y, self.mu, self.data)
+        return g
 
-    def hessian(self, x, y):
-        """Exact Hessian of the augmented Lagrangian w.r.t. x (to be replaced by an approximation)."""
-        return np.asarray(jax.hessian(self.lagrangian)(x, y))
+    def hessian(self):
+        """Quasi-Newton approximation of the Hessian of the augmented Lagrangian w.r.t. x."""
+        return self.hess_approx.get_matrix()
 
     def update_y(self):
-        x, y = jnp.asarray(self.x), jnp.asarray(self.y)
-
-        q = np.zeros(self.x.size)
-        for sub in self.subproblems: # each block's Lagrangian gradient at the current x
-            q[sub.index] = sub.gradient(self.x, self.y, self.mu, self.data)
+        x = jnp.asarray(self.x)
+        q = self.g # Lagrangian gradient at the current x, from the inner loop
 
         # make B positive definite: flip negative eigenvalues to |eig|, floored at eig_tol * max|eig|
-        B = self.hessian(x, y)
+        B = self.hessian()
         eig, V = np.linalg.eigh(B)
         floor = self.eig_tol * np.max(np.abs(eig))
         eig_pd = np.maximum(np.abs(eig), floor)
@@ -166,17 +181,25 @@ class SecondOrderALBCD():
         return np.minimum(np.where(grow, self.rho * self.mu, self.mu), self.max_mu)
 
     def inner_loop(self):
+        if self.g is None: # y or mu changed: re-evaluate the gradient at the current x
+            self.g = self.gradient(self.x)
+
         for i in range(self.max_inner_iter):
             for sub in self.subproblems:
                 outputs = {}
+                x_old = self.x
                 sub.solve(self.x, self.y, self.mu, self.data, outputs)
                 self.x = outputs.pop("x")
                 self.phi = np.array(outputs.pop("phi"), dtype=float).reshape(self.mu.shape)
                 self.data.update(outputs)
                 self.history["x"].append(self.x.copy())
 
-            opt = max(np.linalg.norm(sub.gradient(self.x, self.y, self.mu, self.data), ord=np.inf)
-                      for sub in self.subproblems)
+                # secant pair between consecutive solve iterates (same y, mu)
+                g_new = self.gradient(self.x)
+                self.hess_approx.update(self.x - x_old, g_new - self.g)
+                self.g = g_new
+
+            opt = np.linalg.norm(self.g, ord=np.inf) # max over blocks of their gradient() norms
             feas = np.max(np.abs(self.phi))
             self.history["optimality"].append(opt)
             self.history["feasibility"].append(feas)
@@ -201,6 +224,7 @@ class SecondOrderALBCD():
 
             self.y = self.update_y()
             self.mu = self.update_mu(phi_old)
+            self.g = None
             phi_old = self.phi
 
         self.tf = time.perf_counter() - t0
