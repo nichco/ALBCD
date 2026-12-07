@@ -1,74 +1,54 @@
-"""Quasi-Newton ALBCD (QNALBCD), after qn_albcd_theory.tex.
+"""Quasi-Newton ALBCD (QNALBCD), after qn_albcd_theory.tex. The class is self-contained (numpy and jax); the example
+also needs modopt and matplotlib, and albcd for the comparison with ALBCD.
 
-ALBCD's first-order multiplier update lambda <- lambda + M phi is replaced by a quasi-Newton step in both the
-primal variables u and the multipliers lambda (x and y in the code), globalized by a trust region on the dual
-function d(lambda), the augmented Lagrangian at the inner solution. ALBCD's Gauss-Seidel inner loop is kept as the
-corrector. Whenever the quasi-Newton model fails, ALBCD's own step is taken.
+ALBCD alternates an inner loop (Gauss-Seidel sweeps over the blocks at fixed multipliers lambda and penalties mu)
+with the multiplier update lambda <- yhat = lambda + M phi, M = diag(mu). QNALBCD keeps the inner loop and adds a
+Newton correction to that update, globalized by a trust region on the dual function d (the augmented Lagrangian at
+the inner solution, whose gradient is phi). Outer iteration k, from the inner solution (u_k, yhat_k), lambda and u
+being y and x in the code:
 
-Notation. The coupling constraints are phi(u) = 0, with multipliers lambda and penalties mu (M = diag(mu)); the
-active local constraints of the blocks are psi(u) = 0, with multipliers sigma. Each block's solve() returns, with
-its solution (the only additions to the block interface),
-  outputs["active"]  a mask over its local constraints in a fixed order,
-  outputs["sigma"]   the multipliers of the active ones, in the convention L_i = AL - sigma^T c_i,
-  outputs["hess"]    the Hessian H_i of L_i in the block's own variables (the augmented Lagrangian AL included),
-  outputs["jac"]     the Jacobian G_i of its active constraints c_i.
+  1. step       lambda = yhat_k + alpha (dlam_N - M phi_k),  dlam_N = -S^-1 phi_k,  S = -P A^-1 P^T,
+                alpha = min(1, Delta / |dlam_N - M phi_k|)   (Delta_0 = |M phi_0|);
+  2. corrector  the inner loop at (lambda, M), warm-started at u_k + du, du = -A^-1 P^T dlam;
+  3. test       accept if ared / pred > eta, with the trapezoid rule on grad d = phi, ared = (phi_k + phi+)^T dlam / 2,
+                and pred = phi_k^T dlam + dlam^T S dlam / 2; Delta /= 4 if the ratio is below 1/4, Delta *= 2 if it
+                is above 3/4 on a step that Delta limited;
+  4. update     on acceptance, the model A (below) and mu (ALBCD's rule); a rejection makes the next step ALBCD's
+                (alpha = 0), which is accepted untested.
 
-Secant pairs. An inner solution v = (u, sigma) at (lambda, mu) satisfies grad f + grad phi^T yhat + grad psi^T sigma
-= 0 and psi = 0, where yhat = lambda + M phi(u) is ALBCD's next multiplier. Two inner solutions with the same
-active set therefore satisfy (exactly for quadratic programs)
+Here dlam = lambda - lambda_k, P = (grad phi(u_k), 0), and A ~ A0 + P^T M P is the KKT matrix of the inner problem in
+v = (u, sigma), with sigma the multipliers of the blocks' active local constraints psi and the penalty-free
 
-    A0 s = y,    s = v+ - v_k,    y = (-grad phi(u_k)^T (yhat+ - yhat_k), 0),
+  A0 = [[grad^2 L0, grad psi^T], [grad psi, 0]],   L0 = f + yhat^T phi + sigma^T psi.
 
-with the penalty-free KKT matrix A0 = [[grad^2 L0, grad psi^T], [grad psi, 0]], L0 = f + yhat^T phi + sigma^T psi.
-B approximates A0, and B + P^T M P the subproblem's KKT matrix A = A0 + P^T M P. B starts from the blocks,
+Model. A = B + P^T M P with B ~ A0. Besides x and phi, each block's solve() returns outputs["active"] (a mask over its
+local constraints in a fixed order), outputs["sigma"] (their multipliers, in the convention L_i = AL - sigma^T c_i),
+outputs["hess"] (the Hessian H_i of L_i in its own variables) and outputs["jac"] (the Jacobian G_i of its active c_i).
+B starts from B0 = blockdiag([[H_i - P_i^T M P_i, -G_i^T], [-G_i, 0]]), so that B0 + P^T M P has each block's KKT
+matrix on its diagonal and the exact penalty coupling P_i^T M P_j off it; only the curvature of f + yhat^T phi across
+blocks is missing. Two inner solutions with the same active set satisfy A0 s = y, s = v+ - v_k,
+y = (-grad phi(u_k)^T (yhat+ - yhat_k), 0), exactly for quadratic programs: after an accepted model step this pair
+updates B by symmetric rank one (SR1); after an ALBCD step or a change of active set, B0 is rebuilt at the new point.
+Since lambda and mu enter the inner problem only through yhat, an inner solution at (lambda, mu) is also the one at
+(yhat - mu+ phi, mu+), so a penalty change needs no reset.
 
-    B0 = blockdiag([[H_i - P_i^T M P_i, -G_i^T], [-G_i, 0]]),    P_i = grad phi restricted to block i,
-
-so B0 + P^T M P holds each block's own KKT matrix on its diagonal and the exact penalty coupling P_i^T M P_j off
-it; only the curvature of f + yhat^T phi across blocks is missing. A symmetric-rank-one (SR1) update with each pair
-of accepted inner solutions supplies it. A reset (a change of active set, or a rejection) rebuilds B0 at the next
-accepted point. Because lambda and mu enter only through yhat, v is also the inner solution at
-(lambda - (mu+ - mu) phi, mu+): when ALBCD's penalty rule raises mu, the current point is re-expressed at the new
-penalty, and B stays valid.
-
-Step. With P = [grad phi(u_k), 0], the Newton system [[A, P^T], [P, 0]] (dv, dlam) = -(0, phi) gives
-
-    dlam_N = -S^-1 phi,    dv = -A^-1 P^T dlam,    S = -P A^-1 P^T,
-
-or equivalently lambda_k + dlam_N = yhat_k + (P A0^-1 P^T)^-1 phi: ALBCD's update plus a penalty-free Newton
-correction. S models the Hessian of d, which is <= 0 at an inner minimizer and >= -M^-1 if grad^2 L0 is positive
-semidefinite on null(grad psi). The eigenvalues of M^1/2 S M^1/2 are clipped to [-1, -eps] (giving S_hat), which
-keeps the predicted increase of d, pred = phi_k^T dlam + 1/2 dlam^T S_hat dlam, positive (before the max_y
-projection). The multiplier step interpolates between ALBCD's update dlam_F = M phi and the clipped Newton step
-dlam_N = -S_hat^-1 phi,
-
-    dlam = dlam_F + alpha (dlam_N - dlam_F),    alpha = min(1, Delta / |dlam_N - dlam_F|),
-
-and the trial inner solve at lambda_k + dlam is warm-started at u_k + du. Without B (S_hat = -M^-1, du = 0), the
-step is ALBCD's outer iteration.
-
-Trust region. The actual increase of d is the trapezoid rule on grad d = phi, ared = 1/2 (phi_k + phi+)^T dlam,
-exact for a quadratic d. A model step is accepted if ared / pred > eta. The radius Delta (initially |M phi_0|; if
-phi_0 = 0 it stays 0 and every step keeps ALBCD's multiplier update) shrinks by 4 if the ratio is below 1/4, and
-doubles if it is above 3/4 on a step that it limited. A rejection discards B, so the next step is ALBCD's, which
-is accepted untested (and B0 is rebuilt at its solution). Every iteration costs one inner solve.
+Safeguards. S is <= 0 at an inner minimizer and >= -M^-1 if grad^2 L0 is positive semidefinite on null(grad psi);
+S is used with the eigenvalues of M^1/2 S M^1/2 clipped to [-1, -eps], which keeps pred > 0. lambda is projected on
+[-max_y, max_y] as in ALBCD. Without a model (alpha = 0, du = 0) every outer iteration is ALBCD's.
 
 Departures from the description:
-  * B learns A0 from pairs in yhat, and a penalty change re-expresses the current point. The description resets B
-    and skips the ratio test at every change of mu, which with ALBCD's penalty rule was nearly every iteration.
-  * Steps without B (ALBCD's) are accepted untested and keep Delta; a rejection discards B, whose pair is unused.
-    The description tests every step and keeps and updates B, which led to endless rejections with inexact inner
-    solves or a nonconvex dual.
-  * No radius cap (the description's 1e3 Delta_0): it held the Newton correction far below what large multipliers
-    need.
-  * ared uses the trapezoid rule instead of d+ - d_k, which needs f and loses its digits to cancellation. Its error
-    is first order in the inner-solve error, so kappa opt_tol / feas_tol > 1 makes the ratio noisy. The noise rule
-    is dropped: a noisy rejection costs one inner solve and falls back to ALBCD's step.
-  * B starts from the blocks' Hessians instead of a multiple of the identity. Learning A0 from pairs alone needs
-    about as many pairs as A0 has rows; on the ranger2 wing (99 variables, 83 coupling constraints) every step from
-    a one-pair B was rejected, while B0 gives Newton steps from the first outer iteration (25 sweeps vs ALBCD's 75).
-  * The clip acts on M^1/2 S M^1/2, one penalty per constraint. Blocks also return the active mask, since equal
-    sizes of sigma do not imply the same active set. sigma has no warm start (the interface cannot pass one).
+  * B learns A0 from pairs in yhat, so a penalty change needs no reset. The description resets B and skips the ratio
+    test whenever mu changes, which with ALBCD's penalty rule is nearly every iteration.
+  * ALBCD's steps are accepted untested, and a rejection makes the next step ALBCD's. The description tests every
+    step and keeps B, which led to endless rejections with inexact inner solves or a nonconvex dual.
+  * No radius cap: the description's 1e3 Delta_0 held the Newton correction far below what large multipliers need.
+  * ared uses the trapezoid rule instead of d+ - d_k, which needs f and loses its digits to cancellation. Its error is
+    first order in the inner-solve error, so kappa opt_tol / feas_tol > 1 makes the ratio noisy.
+  * B starts from the blocks' Hessians instead of a multiple of the identity. From pairs alone, B needs about as many
+    pairs as A0 has rows: on the ranger2 wing (99 variables, 83 coupling constraints) every step from a one-pair B was
+    rejected, while B0 gives Newton steps from the first outer iteration (25 sweeps vs ALBCD's 75).
+  * The clip acts on M^1/2 S M^1/2, one penalty per constraint, and blocks return an active mask, since equal sizes of
+    sigma do not imply the same active set.
 """
 import time
 from types import SimpleNamespace
@@ -79,42 +59,74 @@ jax.config.update("jax_enable_x64", True)  # jax defaults to float32
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
-from albcd import ALBCD, Subproblem
 
 
-class QNALBCD(ALBCD):
-    """ALBCD with a trust-region quasi-Newton primal-dual outer update; see the module docstring.
+class QNALBCD:
+    """ALBCD with a trust-region Newton correction of its multiplier update; see the module docstring.
 
-    Parameters are those of ALBCD, plus
+    Parameters
+    ----------
+    subproblems : list
+        The blocks, swept in this order. A block has the attribute index (its entries of x) and the methods
+          solve(x, y, mu, data, outputs)  minimizes the augmented Lagrangian f + y^T phi + 1/2 sum(mu phi^2) over
+                                          x[index], subject to the block's local constraints and with the other
+                                          entries fixed, and sets outputs["x"] (the new x), outputs["phi"] (phi at
+                                          it) and the model outputs "active", "sigma", "hess" and "jac"; any other
+                                          outputs are added to data, which every block receives;
+          gradient(x, y, mu, data)        the gradient of the block's Lagrangian in x[index], zero at a KKT point.
+    x0, mu0 : array
+        Initial point, and initial penalties (one per coupling constraint). The multipliers start at zero.
     phi : callable
         JAX function of the full x: the coupling constraints (the outer loop needs their Jacobian).
+    data0 : dict, optional
+        Initial data shared by the blocks.
+    feas_tol, opt_tol : float
+        Convergence: max |phi| <= feas_tol and the largest block gradient (infinity norm) <= opt_tol.
+    kappa : float
+        The inner loop stops when the optimality is below opt_tol * max(1, kappa * feasibility / feas_tol).
+    rho, tau, max_mu : float
+        ALBCD's penalty rule: mu_j <- min(rho mu_j, max_mu) where |phi_j| > max(tau |phi_j previous|, feas_tol).
+    max_y : float
+        Bound on |lambda|.
+    max_outer_iter, max_inner_iter : int
+        Limits on the outer iterations (one inner loop each) and on the sweeps of each inner loop.
     eta : float
         Acceptance threshold of the trust-region ratio.
     eps : float
         The eigenvalues of M^1/2 S M^1/2 are clipped to [-1, -eps], which keeps S_hat invertible.
-    history records every inner solve (sweeps of rejected trials included); history["accepted"] has one entry
-    per step (outer iterations 2 to k).
+    verbose : bool
+        Print a line per outer iteration.
+
+    solve() sets x, y (= lambda), mu, phi and data of the last inner solution, success, tf (wall time) and history:
+    "x" after every block solve, "optimality" and "feasibility" after every sweep (rejected trials included), and
+    "accepted" per step (outer iterations 2 to k).
     """
 
-    def __init__(self, subproblems, x0, mu0, phi, eta=0.01, eps=1e-8, **kwargs):
-        super().__init__(subproblems, x0, mu0, **kwargs)  # tolerances, penalty rule, y (= lambda), data, history
-        self.jac, self.eta, self.eps = jax.jacobian(phi), eta, eps
+    def __init__(self, subproblems, x0, mu0, phi, data0=None, feas_tol=1e-3, opt_tol=1e-4, kappa=10.0, rho=1.2,
+                 tau=0.5, max_mu=1e3, max_y=1e6, max_outer_iter=100, max_inner_iter=10,
+                 eta=0.01, eps=1e-8, verbose=True):
+        self.subproblems, self.grad_phi = subproblems, jax.jacobian(phi)
+        self.x, self.mu, self.data = np.array(x0, dtype=float), np.array(mu0, dtype=float), dict(data0 or {})
+        self.y, self.phi = np.zeros_like(self.mu), None
+        self.feas_tol, self.opt_tol, self.kappa = feas_tol, opt_tol, kappa
+        self.rho, self.tau, self.max_mu, self.max_y = rho, tau, max_mu, max_y
+        self.max_outer_iter, self.max_inner_iter = max_outer_iter, max_inner_iter
+        self.eta, self.eps, self.verbose = eta, eps, verbose
+        self.success, self.tf = False, None
+        self.history = dict(x=[self.x.copy()], optimality=[], feasibility=[], accepted=[])
 
     def inner_solve(self, x, y, mu, data):
         """ALBCD's inner loop at fixed (y, mu): Gauss-Seidel sweeps over the blocks until the optimality is below
-        opt_tol * max(1, kappa * feasibility / feas_tol). Returns the inner solution."""
+        opt_tol * max(1, kappa * feasibility / feas_tol). Returns the inner solution, with yhat = y + mu phi and
+        the blocks' model outputs of the last sweep."""
         data = dict(data)
-        for i in range(self.max_inner_iter):
-            active, sigma, hess, jac = [], [], [], []
+        for _ in range(self.max_inner_iter):
+            blocks = []
             for sub in self.subproblems:
                 outputs = {}
                 sub.solve(x, y, mu, data, outputs)
-                x = outputs.pop("x")
-                phi = np.array(outputs.pop("phi"), dtype=float).reshape(mu.shape)
-                active.append(np.atleast_1d(outputs.pop("active")))
-                sigma.append(np.atleast_1d(outputs.pop("sigma")))
-                hess.append(outputs.pop("hess"))
-                jac.append(outputs.pop("jac"))
+                x, phi = outputs.pop("x"), np.asarray(outputs.pop("phi"), dtype=float).reshape(mu.shape)
+                blocks.append({key: outputs.pop(key) for key in ("active", "sigma", "hess", "jac")})
                 data.update(outputs)
                 self.history["x"].append(x.copy())
             opt = max(np.linalg.norm(sub.gradient(x, y, mu, data), np.inf) for sub in self.subproblems)
@@ -123,100 +135,92 @@ class QNALBCD(ALBCD):
             self.history["feasibility"].append(feas)
             if opt <= self.opt_tol * max(1.0, self.kappa * feas / self.feas_tol):
                 break
-        return SimpleNamespace(x=x, y=y, mu=mu, data=data, phi=phi, active=np.concatenate(active),
-                               sigma=np.concatenate(sigma), hess=hess, jac=jac, opt=opt, feas=feas)
+        stack = lambda key: np.concatenate([np.atleast_1d(b[key]) for b in blocks])
+        return SimpleNamespace(x=x, y=y, mu=mu, yhat=y + mu * phi, phi=phi, data=data, opt=opt, feas=feas,
+                               blocks=blocks, active=stack("active"), sigma=stack("sigma"))
 
-    def block_B0(self, pt):
-        """B0 ~ A0 from the blocks' Hessians and active-constraint Jacobians at the inner solution pt, whose
-        penalty pt.mu is the one the blocks' Hessians include; v = (u, sigma), sigma ordered block by block"""
+    def model(self, pt):
+        """P = (grad phi(u), 0) and B0 = blockdiag([[H_i - P_i^T M P_i, -G_i^T], [-G_i, 0]]) ~ A0 at the inner
+        solution pt, whose penalty pt.mu is the one the blocks' Hessians include; v = (u, sigma), sigma ordered
+        block by block"""
         n, p = pt.x.size, pt.sigma.size
-        P = np.asarray(self.jac(jnp.asarray(pt.x)))
+        P = np.hstack([self.grad_phi(jnp.asarray(pt.x)), np.zeros((pt.mu.size, p))])
         B0, j = np.zeros((n + p, n + p)), n
-        for sub, H, G in zip(self.subproblems, pt.hess, pt.jac):
+        for sub, b in zip(self.subproblems, pt.blocks):
             i = np.arange(n)[sub.index]  # this block's u
-            G = np.reshape(G, (-1, i.size))
+            G = np.reshape(b["jac"], (-1, i.size))
             k = np.arange(j, j + len(G))  # this block's sigma
-            B0[np.ix_(i, i)] = H - P[:, i].T @ (pt.mu[:, None] * P[:, i])
+            B0[np.ix_(i, i)] = b["hess"] - P[:, i].T @ (pt.mu[:, None] * P[:, i])
             B0[np.ix_(i, k)], B0[np.ix_(k, i)] = -G.T, -G
             j += len(G)
-        return B0
+        return P, B0
 
     def solve(self):
         t0 = time.perf_counter()
-        cur = self.inner_solve(self.x, self.y, self.mu, self.data)  # current point; ALBCD's first outer iteration
-        B = self.block_B0(cur)  # approximation of A0; None after a reset until the next accepted point
-        Delta = np.linalg.norm(cur.mu * cur.phi)
-        k = 1
-        while not (cur.feas <= self.feas_tol and cur.opt <= self.opt_tol) and k < self.max_outer_iter:
+        converged = lambda pt: pt.feas <= self.feas_tol and pt.opt <= self.opt_tol
+        M = self.mu
+        cur = self.inner_solve(self.x, self.y, M, self.data)  # current point; ALBCD's first outer iteration
+        P, B = self.model(cur)
+        Delta, fallback, k = np.linalg.norm(M * cur.phi), False, 1
+        while not converged(cur) and k < self.max_outer_iter:
             k += 1
-            M, n, p = cur.mu, cur.x.size, cur.sigma.size
-            P = np.hstack([self.jac(jnp.asarray(cur.x)), np.zeros((M.size, p))])  # (grad phi(u_k), 0)
-
-            # ALBCD's step, or the trust-region step towards the Newton step once B has curvature
-            first_order, ratio = B is None, np.nan
-            dlam_F = M * cur.phi
-            dlam, AiPt = dlam_F, np.zeros((n + p, M.size))
-            if not first_order:
+            # 1. multiplier step: ALBCD's next multiplier yhat_k plus a fraction alpha of the Newton correction
+            #    dlam_N - M phi, where dlam_N = -S_hat^-1 phi and S = -P A^-1 P^T, A = B + P^T M P
+            correction, AiPt, ratio = np.zeros(M.size), np.zeros(P.T.shape), np.nan
+            if not fallback:
                 try:
                     AiPt = np.linalg.solve(B + P.T @ (M[:, None] * P), P.T)  # A^-1 P^T
                     r = np.sqrt(M)
                     e, Q = np.linalg.eigh(-r[:, None] * (P @ AiPt) * r)  # eigenvalues of M^1/2 S M^1/2
                     S_hat = (Q * np.clip(e, -1.0, -self.eps)) @ Q.T / np.outer(r, r)
-                    dlam_N = -np.linalg.solve(S_hat, cur.phi)
-                    gap = np.linalg.norm(dlam_N - dlam_F)
-                    alpha = min(1.0, Delta / gap) if gap > 0 else 1.0
-                    dlam = dlam_F + alpha * (dlam_N - dlam_F)
+                    correction = -np.linalg.solve(S_hat, cur.phi) - M * cur.phi
                 except np.linalg.LinAlgError:  # singular A: take ALBCD's step
-                    B, first_order, AiPt = None, True, np.zeros((n + p, M.size))
-            dlam = np.clip(cur.y + dlam, -self.max_y, self.max_y) - cur.y
-            dv = -AiPt @ dlam
+                    fallback, correction, AiPt = True, np.zeros(M.size), np.zeros(P.T.shape)
+            gap = np.linalg.norm(correction)
+            alpha = min(1.0, Delta / gap) if gap > 0 else 1.0
+            y = np.clip(cur.yhat + alpha * correction, -self.max_y, self.max_y)
+            dlam = y - (cur.yhat - M * cur.phi)  # from lambda_k, the multiplier of the current point at penalty M
 
-            # trial inner solve (corrector), warm-started at the predicted u_k + du
-            trial = self.inner_solve(cur.x + dv[:n], cur.y + dlam, M, cur.data)
+            # 2. corrector: ALBCD's inner loop at (y, M), warm-started at the predicted u_k + du, du = -A^-1 P^T dlam
+            trial = self.inner_solve(cur.x - (AiPt @ dlam)[:cur.x.size], y, M, cur.data)
 
-            # ratio of the actual (trapezoid rule) to the predicted increase of d; ALBCD's step is accepted untested
-            accept = first_order
-            if not first_order:
-                pred = cur.phi @ dlam + 0.5 * dlam @ S_hat @ dlam
-                ratio = 0.5 * (cur.phi + trial.phi) @ dlam / pred
-                if ratio < 0.25:
-                    Delta /= 4
-                elif ratio > 0.75 and alpha < 1:
-                    Delta *= 2
+            # 3. trust region: actual (trapezoid rule) vs predicted increase of d; ALBCD's step is accepted untested
+            accept = fallback
+            if not fallback:
+                ratio = 0.5 * (cur.phi + trial.phi) @ dlam / (cur.phi @ dlam + 0.5 * dlam @ S_hat @ dlam)
+                Delta *= 0.25 if ratio < 0.25 else 2.0 if ratio > 0.75 and alpha < 1 else 1.0
                 accept = bool(ratio > self.eta)
-
-            # SR1 update with the pair of accepted inner solutions with the same active set; otherwise discard B
-            if accept and B is not None and np.array_equal(trial.active, cur.active):
-                s = np.concatenate([trial.x - cur.x, trial.sigma - cur.sigma])
-                r = -P.T @ (dlam + M * (trial.phi - cur.phi)) - B @ s  # y - B s, y = (-grad phi^T dyhat, 0)
-                if abs(r @ s) > 1e-8 * np.linalg.norm(r) * np.linalg.norm(s):  # the usual SR1 skip rule
-                    B = B + np.outer(r, r) / (r @ s)
-            else:
-                B = None
-
             self.history["accepted"].append(accept)
-            self._log(f"outer {k:4d} | sweeps {len(self.history['optimality']):4d} | feasibility {trial.feas:.3e} "
+            if self.verbose:
+                print(f"outer {k:4d} | sweeps {len(self.history['optimality']):4d} | feasibility {trial.feas:.3e} "
                       f"| optimality {trial.opt:.3e} | ratio {ratio:9.3e} | {'accepted' if accept else 'rejected'} "
                       f"| mu {np.max(M):.3e}")
 
-            # on acceptance: ALBCD's penalty rule, and the trial re-expressed at the new penalty (same yhat and phi)
+            # 4. on acceptance: SR1 update of B with the pair of model-step inner solutions with the same active set,
+            #    y = (-grad phi^T dyhat, 0); otherwise B0 at the new point. Then ALBCD's penalty rule: the new point
+            #    keeps its yhat, so it is the inner solution at (yhat - mu+ phi, mu+). A rejection makes the next step
+            #    ALBCD's.
             if accept:
-                B = self.block_B0(trial) if B is None else B  # rebuilt before re-expression: trial.mu is the blocks'
-                mu, cur = self._update_mu(M, trial.phi, cur.phi), trial
-                cur.y, cur.mu = cur.y - (mu - M) * cur.phi, mu
+                P_new, B0 = self.model(trial)
+                if not fallback and np.array_equal(trial.active, cur.active):
+                    s = np.concatenate([trial.x - cur.x, trial.sigma - cur.sigma])
+                    r = -P.T @ (trial.yhat - cur.yhat) - B @ s
+                    if abs(r @ s) > 1e-8 * np.linalg.norm(r) * np.linalg.norm(s):  # the usual SR1 skip rule
+                        B = B + np.outer(r, r) / (r @ s)
+                else:
+                    B = B0
+                grow = np.abs(trial.phi) > np.maximum(self.tau * np.abs(cur.phi), self.feas_tol)
+                M = np.minimum(np.where(grow, self.rho * M, M), self.max_mu)
+                cur, P = trial, P_new
+            fallback = not accept
 
-        self.success = bool(cur.feas <= self.feas_tol and cur.opt <= self.opt_tol)
+        self.success = bool(converged(cur))
         self.x, self.y, self.mu, self.phi, self.data = cur.x, cur.y, cur.mu, cur.phi, cur.data
         self.tf = time.perf_counter() - t0
-        self._log(f"{'QNALBCD converged' if self.success else 'QNALBCD failed'} after {k} outer iterations, "
+        if self.verbose:
+            print(f"{'QNALBCD converged' if self.success else 'QNALBCD failed'} after {k} outer iterations, "
                   f"{len(self.history['optimality'])} sweeps ({self.tf:.2f} s)")
         return self
-
-
-
-
-
-
 
 
 def f(x):
@@ -236,27 +240,32 @@ L = jax.jit(lambda x, y, mu: f(x) + y @ phi(x) + 0.5 * jnp.sum(mu * phi(x)**2)) 
 grad_L, hess_L = jax.jit(jax.grad(L)), jax.jit(jax.hessian(L))
 
 
-class Block(Subproblem):
+class Block:
     """Minimizes the augmented Lagrangian over x[index], subject to con(x[index]) >= 0 if con is given, with the
     other entries fixed."""
 
     def __init__(self, index, con=None):
-        self.con = con
+        self.index, self.con = index, con
         self.con_jac = None if con is None else jax.jit(jax.jacfwd(con))
         self.con_hess = None if con is None else jax.jit(jax.hessian(con))
-        super().__init__(index)
+
+    def full(self, x, v):
+        """x with v in this block's entries"""
+        x = np.array(x, dtype=float)
+        x[self.index] = v
+        return x
 
     def solve(self, x, y, mu, data, outputs):
         constraints = {} if self.con is None else dict(con=lambda v: np.asarray(self.con(v)),
                                                        jac=lambda v: np.asarray(self.con_jac(v)), cl=0.0)
-        problem = mo.ProblemLite(x0=self.decompose(x), obj=lambda v: float(L(self.recompose(x, v), y, mu)),
-                                 grad=lambda v: np.asarray(grad_L(self.recompose(x, v), y, mu))[self.index],
+        problem = mo.ProblemLite(x0=x[self.index], obj=lambda v: float(L(self.full(x, v), y, mu)),
+                                 grad=lambda v: np.asarray(grad_L(self.full(x, v), y, mu))[self.index],
                                  **constraints)
         optimizer = mo.OpenSQP(problem, maxiter=200, opt_tol=1e-12, turn_off_outputs=True)
         optimizer.solve()
         v, c, self.pi = (np.asarray(optimizer.results[key]) for key in ("x", "c", "pi"))
 
-        outputs["x"] = self.recompose(x, v)
+        outputs["x"] = self.full(x, v)
         outputs["phi"] = np.asarray(phi(outputs["x"]))
         outputs["active"] = c <= 1e-10  # active constraints, in OpenSQP's (fixed) order
         outputs["sigma"] = self.pi[outputs["active"]]
@@ -271,12 +280,13 @@ class Block(Subproblem):
     def gradient(self, x, y, mu, data):
         # gradient of the block's Lagrangian (OpenSQP's sign: L - pi^T c): zero iff x[index] is a KKT point
         g = np.asarray(grad_L(x, y, mu))[self.index]
-        return g if self.con is None else g - np.asarray(self.con_jac(self.decompose(x))).T @ self.pi
+        return g if self.con is None else g - np.asarray(self.con_jac(x[self.index])).T @ self.pi
 
 
 if __name__ == "__main__":
     import warnings
     warnings.filterwarnings("ignore")
+    from albcd import ALBCD  # only for the comparison
 
     x0, mu0 = np.tile([-1.2, 1.0], 2), np.ones(2)  # Rosenbrock's classical start, in both copies
     x_star = np.tile([0.58283410, 0.33492390], 2)  # unique minimizer (lambda* = (-0.834332, 0))
@@ -286,8 +296,8 @@ if __name__ == "__main__":
     runs = {}
     for feas_tol, opt_tol in [(1e-3, 1e-4), (1e-8, 1e-8)]:  # ALBCD's default tolerances, and tight tolerances
         tol = dict(feas_tol=feas_tol, opt_tol=opt_tol)
-        runs["ALBCD", feas_tol] = ALBCD(blocks(), x0, mu0.copy(), **tol, **settings).solve()
-        runs["QNALBCD", feas_tol] = QNALBCD(blocks(), x0, mu0.copy(), phi, **tol, **settings).solve()
+        runs["ALBCD", feas_tol] = ALBCD(blocks(), x0, mu0, **tol, **settings).solve()
+        runs["QNALBCD", feas_tol] = QNALBCD(blocks(), x0, mu0, phi, **tol, **settings).solve()
         print(f"\nfeas_tol {feas_tol:.0e}, opt_tol {opt_tol:.0e}")
         for method in ["ALBCD", "QNALBCD"]:
             opt = runs[method, feas_tol]
