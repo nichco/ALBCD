@@ -252,7 +252,7 @@ if __name__ == "__main__":
     warnings.filterwarnings("ignore")
 
     x0 = np.tile([-1.2, 1.0], 2)
-    mu0 = np.ones(2)
+    mu0 = np.ones(2) * 10
 
     subproblems = [Block(slice(0, 2), parabola), Block(slice(2, 4))]
 
@@ -287,16 +287,18 @@ if __name__ == "__main__":
     ax.plot(x1, (1 + x1**2) / 4, '--', color='black', linewidth=2, alpha=0.5)
     ax.fill_between(x1, 1.5, (1 + x1**2) / 4, color='black', alpha=0.4)
 
-    ax.plot(*np.array(history["x"])[:, :2].T, 's-', color='tab:orange', linewidth=2, markersize=6, mec='k')
+    ax.plot(x_history[:, 0], x_history[:, 1], 's-', color='tab:orange', linewidth=2, markersize=6, mec='k')
+    ax.plot(x_history[:, 2], x_history[:, 3], 's-', color='tab:purple', linewidth=2, markersize=6, mec='k')
 
-    ax.plot(x_history[:, 0], x_history[:, 1], color='tab:orange', linewidth=2, markersize=6, mec='k')
-    ax.plot(x_history[:, 2], x_history[:, 3], color='tab:purple', linewidth=2, markersize=6, mec='k')
-
-    ax.set(xlim=(-1.5, 1.5), ylim=(-0.5, 1.5), xlabel='$x_1$', ylabel='$x_2$', aspect='equal')
+    ax.set_xlim((-1.5, 1.5))
+    ax.set_ylim((-0.5, 1.5))
+    ax.set_xlabel('$x_1$')
+    ax.set_ylabel('$x_2$')
+    ax.set_aspect('equal')
 
     plt.figure()
-    for key in ["optimality", "feasibility"]:
-        plt.semilogy(range(1, len(history[key]) + 1), history[key], label=key)
+    plt.semilogy(range(1, len(history["optimality"]) + 1), history["optimality"], label="optimality")
+    plt.semilogy(range(1, len(history["feasibility"]) + 1), history["feasibility"], label="feasibility")
     plt.xlabel("sweep")
     plt.legend()
     plt.show()
