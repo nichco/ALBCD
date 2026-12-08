@@ -1,5 +1,5 @@
 """Quasi-Newton ALBCD (QNALBCD), after qn_albcd_theory.tex. The class is self-contained (numpy and jax); the example
-also needs modopt and matplotlib, and albcd for the comparison with ALBCD.
+also needs modopt and matplotlib.
 
 ALBCD alternates an inner loop (Gauss-Seidel sweeps over the blocks at fixed multipliers lambda and penalties mu)
 with the multiplier update lambda <- yhat = lambda + M phi, M = diag(mu). QNALBCD keeps the inner loop and adds a
@@ -55,51 +55,15 @@ from types import SimpleNamespace
 import numpy as np
 import modopt as mo
 import jax
-jax.config.update("jax_enable_x64", True)  # jax defaults to float32
+jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import matplotlib.pyplot as plt
 from matplotlib.colors import LogNorm
 
 
 class QNALBCD:
-    """ALBCD with a trust-region Newton correction of its multiplier update; see the module docstring.
-
-    Parameters
-    ----------
-    subproblems : list
-        The blocks, swept in this order. A block has the attribute index (its entries of x) and the methods
-          solve(x, y, mu, data, outputs)  minimizes the augmented Lagrangian f + y^T phi + 1/2 sum(mu phi^2) over
-                                          x[index], subject to the block's local constraints and with the other
-                                          entries fixed, and sets outputs["x"] (the new x), outputs["phi"] (phi at
-                                          it) and the model outputs "active", "sigma", "hess" and "jac"; any other
-                                          outputs are added to data, which every block receives;
-          gradient(x, y, mu, data)        the gradient of the block's Lagrangian in x[index], zero at a KKT point.
-    x0, mu0 : array
-        Initial point, and initial penalties (one per coupling constraint). The multipliers start at zero.
-    phi : callable
-        JAX function of the full x: the coupling constraints (the outer loop needs their Jacobian).
-    data0 : dict, optional
-        Initial data shared by the blocks.
-    feas_tol, opt_tol : float
-        Convergence: max |phi| <= feas_tol and the largest block gradient (infinity norm) <= opt_tol.
-    kappa : float
-        The inner loop stops when the optimality is below opt_tol * max(1, kappa * feasibility / feas_tol).
-    rho, tau, max_mu : float
-        ALBCD's penalty rule: mu_j <- min(rho mu_j, max_mu) where |phi_j| > max(tau |phi_j previous|, feas_tol).
-    max_y : float
-        Bound on |lambda|.
-    max_outer_iter, max_inner_iter : int
-        Limits on the outer iterations (one inner loop each) and on the sweeps of each inner loop.
-    eta : float
-        Acceptance threshold of the trust-region ratio.
-    eps : float
-        The eigenvalues of M^1/2 S M^1/2 are clipped to [-1, -eps], which keeps S_hat invertible.
-    verbose : bool
-        Print a line per outer iteration.
-
-    solve() sets x, y (= lambda), mu, phi and data of the last inner solution, success, tf (wall time) and history:
-    "x" after every block solve, "optimality" and "feasibility" after every sweep (rejected trials included), and
-    "accepted" per step (outer iterations 2 to k).
+    """
+    ALBCD with a trust-region Newton coordination step.
     """
 
     def __init__(self, subproblems, x0, mu0, phi, data0=None, feas_tol=1e-3, opt_tol=1e-4, kappa=10.0, rho=1.2,
@@ -286,50 +250,53 @@ class Block:
 if __name__ == "__main__":
     import warnings
     warnings.filterwarnings("ignore")
-    from albcd import ALBCD  # only for the comparison
 
-    x0, mu0 = np.tile([-1.2, 1.0], 2), np.ones(2)  # Rosenbrock's classical start, in both copies
-    x_star = np.tile([0.58283410, 0.33492390], 2)  # unique minimizer (lambda* = (-0.834332, 0))
-    blocks = lambda: [Block(slice(0, 2), parabola), Block(slice(2, 4))]
-    settings = dict(max_mu=1e3, rho=1.2, tau=0.5, max_y=1e6, max_outer_iter=100, max_inner_iter=100, verbose=False)
+    x0 = np.tile([-1.2, 1.0], 2)
+    mu0 = np.ones(2)
 
-    runs = {}
-    for feas_tol, opt_tol in [(1e-3, 1e-4), (1e-8, 1e-8)]:  # ALBCD's default tolerances, and tight tolerances
-        tol = dict(feas_tol=feas_tol, opt_tol=opt_tol)
-        runs["ALBCD", feas_tol] = ALBCD(blocks(), x0, mu0, **tol, **settings).solve()
-        runs["QNALBCD", feas_tol] = QNALBCD(blocks(), x0, mu0, phi, **tol, **settings).solve()
-        print(f"\nfeas_tol {feas_tol:.0e}, opt_tol {opt_tol:.0e}")
-        for method in ["ALBCD", "QNALBCD"]:
-            opt = runs[method, feas_tol]
-            print(f"  {method:8s} {'converged' if opt.success else 'failed':9s} | "
-                  f"sweeps {len(opt.history['optimality']):3d} | |x - x*| {np.max(np.abs(opt.x - x_star)):.1e} | "
-                  f"y ({opt.y[0]: .6f}, {opt.y[1]: .6f})")
+    subproblems = [Block(slice(0, 2), parabola), Block(slice(2, 4))]
 
-    # iterates (tight tolerances) on the contour plot, and convergence against sweeps
-    plt.rcParams.update({'font.size': 14})
-    fig, ax = plt.subplots(1, 2, figsize=(12, 5.5))
+    opt = QNALBCD(subproblems, 
+                  x0, 
+                  mu0, 
+                  phi, 
+                  feas_tol=1e-4, 
+                  opt_tol=1e-4, 
+                  max_mu=1e3, 
+                  rho=1.2, 
+                  tau=0.5, 
+                  max_y=1e6, 
+                  max_outer_iter=100, 
+                  max_inner_iter=100, 
+                  verbose=False)
+
+    opt.solve()
+
+    history = opt.history
+
+    x_history = np.array(history["x"])
+    print("x_history shape:", x_history.shape)
+
+    fig, ax = plt.subplots()
     X, Y = np.meshgrid(np.linspace(-1.5, 1.5, 300), np.linspace(-0.5, 1.5, 200))
     Z = (1 - X)**2 + 100 * (Y - X**2)**2
-    levels = np.geomspace(1e-2, Z.max(), 30)
-    norm = LogNorm()
-    ax[0].contour(X, Y, Z, levels=levels, cmap='Blues_r', norm=norm, alpha=0.4, linewidths=0.5)
-    ax[0].contourf(X, Y, Z, levels=levels, cmap='Blues_r', norm=norm, alpha=0.5)
+    levels, norm = np.geomspace(1e-2, Z.max(), 30), LogNorm()
+    ax.contour(X, Y, Z, levels=levels, cmap='Blues_r', norm=norm, alpha=0.4, linewidths=0.5)
+    ax.contourf(X, Y, Z, levels=levels, cmap='Blues_r', norm=norm, alpha=0.5)
     x1 = X[0]
-    ax[0].plot(x1, (1 + x1**2) / 4, '--', color='black', linewidth=2, alpha=0.5)
-    ax[0].fill_between(x1, 1.5, (1 + x1**2) / 4, color='black', alpha=0.4)  # infeasible region above the parabola
-    ax[0].plot(1, 1, 'x', color='k', markersize=9, mew=2)  # unconstrained minimizer (infeasible)
-    for (method, color, width) in [("ALBCD", 'tab:purple', 5), ("QNALBCD", 'tab:orange', 2)]:
-        history = np.array(runs[method, 1e-8].history["x"])  # block A's copy zA after every block solve
-        ax[0].plot(history[:, 0], history[:, 1], 's-', color=color, linewidth=width, markersize=2 * width + 2,
-                   mec='k', label=method)
-        merit = np.maximum(runs[method, 1e-8].history["feasibility"], runs[method, 1e-8].history["optimality"])
-        ax[1].semilogy(np.arange(1, merit.size + 1), merit, 'o-', color=color, markersize=4, label=method)
-    ax[0].plot(*x_star[:2], 's', color='#D462AD', markersize=8, zorder=11, mec='k')
-    ax[0].set(xlim=(-1.5, 1.5), ylim=(-0.5, 1.5), xlabel='$x_1$', ylabel='$x_2$', aspect='equal',
-              xticks=[-1, 0, 1], yticks=[0, 1])
-    ax[0].legend()
-    ax[1].axhline(1e-8, color='k', linestyle='--', linewidth=1)
-    ax[1].set(xlabel='sweep', ylabel='max(feasibility, optimality)')
-    ax[1].legend()
-    fig.tight_layout()
+    ax.plot(x1, (1 + x1**2) / 4, '--', color='black', linewidth=2, alpha=0.5)
+    ax.fill_between(x1, 1.5, (1 + x1**2) / 4, color='black', alpha=0.4)
+
+    ax.plot(*np.array(history["x"])[:, :2].T, 's-', color='tab:orange', linewidth=2, markersize=6, mec='k')
+
+    ax.plot(x_history[:, 0], x_history[:, 1], color='tab:orange', linewidth=2, markersize=6, mec='k')
+    ax.plot(x_history[:, 2], x_history[:, 3], color='tab:purple', linewidth=2, markersize=6, mec='k')
+
+    ax.set(xlim=(-1.5, 1.5), ylim=(-0.5, 1.5), xlabel='$x_1$', ylabel='$x_2$', aspect='equal')
+
+    plt.figure()
+    for key in ["optimality", "feasibility"]:
+        plt.semilogy(range(1, len(history[key]) + 1), history[key], label=key)
+    plt.xlabel("sweep")
+    plt.legend()
     plt.show()
