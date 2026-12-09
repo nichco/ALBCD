@@ -95,10 +95,11 @@ class QNC():
 
         dy = -S_inv @ phi # delta lambda newton multiplier update
 
-        # dv = -B_inv @ P.T @ dy # delta v newton primal variable update
+        dv = -A_inv @ P.T @ dy # delta v newton primal variable and local constraint multiplier update
+        du = dv[:n_psi] # delta u newton primal variable update
 
         y_new = self.y + dy
-        # x_new = self.x + dv
+        u_new = self.x + dv
 
         return y_new
 
