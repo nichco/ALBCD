@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Sequence
+from typing import Callable, Optional, Sequence
 import numpy as np
 from collections import defaultdict
 from scipy.linalg import block_diag
@@ -22,9 +22,20 @@ class QNC():
                  max_y: float = 1e6,
                  kappa: float = 10.0,
                  verbose: bool = True,
+                 hessian: Optional[Callable] = None,
+                 kkt_terms: Optional[Callable] = None,
                  ):
 
         self.subproblems = subproblems
+        # hessian(x, y, z) -> (n, n) Hessian of the Lagrangian L = f + y^T phi - z^T psi
+        # w.r.t. all of x, used in the Newton step. psi(x) >= 0 lists every local inequality
+        # constraint, in the order the subproblems' psi outputs are concatenated (block order).
+        if hessian is None: raise ValueError("QNC needs hessian(x, y, z) for the Newton step")
+        self.hessian = hessian
+        # kkt_terms(x) -> (grad f, phi, jac phi, psi, jac psi) at any x, all w.r.t. the full x.
+        # Used only by the line search, to evaluate the KKT residual at trial points.
+        if kkt_terms is None: raise ValueError("QNC needs kkt_terms(x) for the Newton step line search")
+        self.kkt_terms = kkt_terms
         self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
         self.data = {} if data0 is None else dict(data0) # other quantities shared between subproblems; never holds x, y, mu or phi
         self.tf = None
@@ -45,8 +56,11 @@ class QNC():
         self.y = np.zeros_like(self.mu) # Lagrange multipliers, one per coupling constraint
         self.phi = None # coupling constraints at the current x, from the latest subproblem solve
         self.jac_phi_blocks = [None] * len(subproblems) # d phi / d (block i variables), one per subproblem
-        self.psi_blocks = [None] * len(subproblems) # local constraints of each block; zero-length if none
+        self.psi_blocks = [None] * len(subproblems) # all local inequality constraints psi_i >= 0 of each block; zero-length if none
         self.jac_psi_blocks = [None] * len(subproblems) # d psi_i / d (block i variables); (0, n_i) if none
+        # multipliers of all local inequality constraints in block order, from the latest
+        # Newton step; sized on the first outer iteration
+        self.z = None
         self.B_blocks = [None] * len(subproblems) # Hessian approximation of each block's subproblem, (n_i, n_i)
         self.history = defaultdict(list)
 
@@ -77,39 +91,68 @@ class QNC():
 
         return y_new
 
+    def _kkt_residual(self, x, y, z, t) -> np.ndarray:
+        # KKT residual of the squared-slack problem at any (x, y, z, t), from the problem-level kkt_terms:
+        #   [grad f + J_phi^T y - J_psi^T z ;  2 z t ;  phi ;  psi - t^2]
+        grad_f, phi, jac_phi, psi, jac_psi = (np.atleast_1d(np.asarray(a, dtype=float)) for a in self.kkt_terms(x))
+        jac_phi, jac_psi = jac_phi.reshape(phi.size, x.size), jac_psi.reshape(psi.size, x.size)
+        return np.concatenate([grad_f + jac_phi.T @ y - jac_psi.T @ z, 2 * z * t, phi, psi - t**2])
+
+    def _line_search(self, x, y, z, t, dx, dy, dz, dt, max_backtracks: int = 30) -> float:
+        # Armijo backtracking on the merit 1/2 |F|^2 of the KKT residual F. The full Newton step
+        # can jump far (e.g. to f's unconstrained minimizer when psi is not yet tight), and the
+        # merit rejects steps that make the KKT residual worse.
+        F0 = self._kkt_residual(x, y, z, t)
+        merit0 = 0.5 * F0 @ F0
+        alpha = 1.0
+        for _ in range(max_backtracks):
+            F = self._kkt_residual(x + alpha * dx, y + alpha * dy, z + alpha * dz, t + alpha * dt)
+            # the Newton direction gives d(1/2 |F|^2)/d alpha = -|F0|^2 = -2 merit0
+            if np.all(np.isfinite(F)) and 0.5 * F @ F <= (1.0 - 2e-4 * alpha) * merit0:
+                break
+            alpha *= 0.5
+        return alpha
+
     # def _newton_step(self, H, phi, psi, jac_phi, jac_psi):
     def _newton_step(self, H, phi, psi, jac_phi, jac_psi, grad):
-        # Newton step on the KKT conditions, written with the augmented-Lagrangian Hessian:
-        #   [H_A  J^T] [ dx  ]     [ grad_x L_A(x, y) ]
-        #   [J    0  ] [ lam ] = - [ psi ; phi        ]
-        # H_A approximates the Hessian of L_A = f + y^T phi + mu/2 |phi|^2 (what each block's
-        # OpenSQP B_k approximates) and grad = grad_x L_A(x, y) at the current x. With this
-        # pairing the coupling part of lam is the increment dy (y_new = y + dy), and the local
-        # part is the full new local multiplier, so the current local multipliers are not needed.
-        # psi holds the active local constraints, including active bounds (one row each).
+        # Primal-dual Newton step with squared slacks, so no active set is tracked: every local
+        # inequality psi >= 0 is written as the equality psi - t^2 = 0 with a free slack t, and
+        # L = f + y^T phi - z^T (psi - t^2). The KKT conditions
+        #   grad f + J_phi^T y - J_psi^T z = 0,   2 z t = 0,   phi = 0,   psi - t^2 = 0
+        # are square and smooth in (x, t, y, z) whichever constraints are active. t is not
+        # stored: it is recomputed as sqrt(psi) from the current x, so psi - t^2 = 0 holds here.
+        # grad = grad f + J_phi^T y at the current x; H = Hessian of L w.r.t. x at (x, y, z).
 
-        nx = self.x.size # total number of primal variables
-        nc = len(phi) + len(psi) # total number of constraints
+        x, y, z = self.x, self.y, self.z
+        nx, n_phi, n_psi = x.size, len(phi), len(psi)
 
-        J = np.vstack([jac_psi, jac_phi]) # (nc, nx): one row per constraint
+        t = np.sqrt(np.maximum(psi, 0.0)) # slack of each local inequality at the current x
+        # the t row reads 2 z dt + 2 t dz = -2 z t; when z = t = 0 it is empty, so floor z there
+        z_t = np.maximum(z, 1e-10)
 
-        A = np.block([[H, J.T],
-                      [J, np.zeros((nc, nc))]])
+        O = np.zeros
+        A = np.block([[H,           O((nx, n_psi)),    jac_phi.T,           -jac_psi.T],
+                      [O((n_psi, nx)), np.diag(2 * z_t), O((n_psi, n_phi)), np.diag(2 * t)],
+                      [jac_phi,     O((n_phi, n_psi)), O((n_phi, n_phi)),   O((n_phi, n_psi))],
+                      [jac_psi,     np.diag(-2 * t),   O((n_psi, n_phi)),   O((n_psi, n_psi))]])
 
-        # B = np.concatenate([np.zeros(nx), -1 * psi, -1 * phi]) # (nx + nc,)
-        B = np.concatenate([-1 * grad, -1 * psi, -1 * phi]) # (nx + nc,)
+        F = np.concatenate([grad - jac_psi.T @ z, 2 * z * t, phi, psi - t**2])
 
-        ans = np.linalg.solve(A, B)
+        ans = np.linalg.solve(A, -F)
 
         dx = ans[:nx]
-        dlambda = ans[nx:]
+        dt = ans[nx:nx + n_psi]
+        dy = ans[nx + n_psi:nx + n_psi + n_phi] # delta y newton multiplier update
+        dz = ans[nx + n_psi + n_phi:] # delta z local multiplier update
 
-        # lam_psi = dlambda[:len(psi)] # full new local multipliers (not an increment)
-        dy = dlambda[len(psi):] # delta lambda newton multiplier update
+        alpha = self._line_search(x, y, z, t, dx, dy, dz, dt)
+        self._log(f"newton step length {alpha:.3g}")
 
-        y_new = self.y + dy
+        x_new = x + alpha * dx
+        y_new = y + alpha * dy
+        z_new = z + alpha * dz
 
-        return y_new
+        return x_new, y_new, z_new
 
     def _block_coordinate_descent(self, opt_tol):
 
@@ -186,23 +229,35 @@ class QNC():
 
             first_order_y = self._update_y(self.y, self.mu, self.phi)
 
-            B = block_diag(*self.B_blocks) # (n, n), block-diagonal across subproblems
-            psi = np.concatenate(self.psi_blocks) # (n_psi,), can be (0,)
+            psi = np.concatenate(self.psi_blocks) # (n_psi,), every local inequality psi >= 0, can be (0,)
             jac_psi = block_diag(*self.jac_psi_blocks) # (n_psi, n), block-diagonal since psi_i is local
             jac_phi = np.hstack(self.jac_phi_blocks) # (n_phi, n)
 
+            if self.z is None: self.z = np.zeros(psi.size)
+
             # raw (unprojected) gradient of each block's augmented Lagrangian at the current x,
-            # in the same block order as B, so earlier blocks see the effect of later ones
-            grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data, project=False)
-                                   for sp in self.subproblems]) # (n,)
+            # in block order, so earlier blocks see the effect of later ones
+            grad_aug = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data, project=False)
+                                       for sp in self.subproblems]) # (n,)
+            # grad_x L_A = grad f + J^T (y + mu phi), so the Lagrangian gradient drops the penalty term
+            grad = grad_aug - jac_phi.T @ (self.mu * self.phi) # (n,), grad_x L(x, y)
+
+            # exact Hessian of the Lagrangian L = f + y^T phi - z^T psi at the current x, y
+            # and z (z from the previous Newton step)
+            H = np.asarray(self.hessian(self.x, self.y, self.z), dtype=float) # (n, n)
 
             # second_order_y = self._newton_step(B, self.phi, psi, jac_phi, jac_psi)
-            second_order_y = self._newton_step(B, self.phi, psi, jac_phi, jac_psi, grad)
+            # second_order_y, z_active = self._newton_step(H, self.phi, psi, jac_phi, jac_psi, grad)
+            x_new, y_new, z_new = self._newton_step(H, self.phi, psi, jac_phi, jac_psi, grad)
 
             # self.y = first_order_y
-            self.y = second_order_y
+            # self.y = second_order_y
 
-            print(self.y)
+            # primal-dual Newton step; the next sweep starts its block solves from x_new
+            self.x = x_new
+            self.y = y_new
+            self.z = z_new # kept for the Hessian and the slack rows of the next step
+            self.history["x"].append(self.x.copy())
 
 
             self.mu = self._update_mu(self.mu, self.phi, phi_old)
@@ -229,14 +284,11 @@ class QNC():
 
 if __name__ == "__main__":
 
-
-    import numpy as np
     import modopt as mo
     import jax
     jax.config.update("jax_enable_x64", True)
     import jax.numpy as jnp
     import matplotlib.pyplot as plt
-    # from subproblem import Subproblem
     import warnings
     warnings.filterwarnings("ignore")
 
@@ -288,19 +340,14 @@ if __name__ == "__main__":
             # # no local constraints: 0 rows, one column per block variable
             # outputs["psi"] = np.zeros(0)
             # outputs["jac_psi"] = np.zeros((0, v_new.size))
-            # active bounds are local equality constraints of the Newton (KKT) system:
-            # psi_k = v_k - bound_k (= 0) with jacobian row e_k. Without them a variable at its
-            # bound (here the slack s >= 0) is treated as free, and the s row of the KKT system
-            # forces the coupling multiplier to 0. This block's x does not change after its own
-            # solve, so the active set stays valid for the rest of the sweep.
+            # local inequality constraints psi >= 0: one per finite bound, all of them every time
+            # (no active set). Lower bounds psi_k = v_k - xl_k (jacobian row e_k) first, then upper
+            # bounds psi_k = xu_k - v_k (row -e_k); kkt_terms() in __main__ uses the same order.
             v_np = np.asarray(v_new)
-            bnd_tol = 1e-8
-            at_lower = np.isfinite(xl) & (np.abs(v_np - xl) <= bnd_tol * (1.0 + np.abs(xl)))
-            at_upper = np.isfinite(xu) & (np.abs(v_np - xu) <= bnd_tol * (1.0 + np.abs(xu)))
-            active = at_lower | at_upper
-            bound = np.where(at_lower, xl, xu)
-            outputs["psi"] = (v_np - bound)[active]
-            outputs["jac_psi"] = np.eye(v_np.size)[active] # (n_active, n_block)
+            has_lower, has_upper = np.isfinite(xl), np.isfinite(xu)
+            eye = np.eye(v_np.size)
+            outputs["psi"] = np.concatenate([(v_np - xl)[has_lower], (xu - v_np)[has_upper]])
+            outputs["jac_psi"] = np.vstack([eye[has_lower], -eye[has_upper]]) # (n_bounds, n_block)
             # OpenSQP's final damped-BFGS approximation of this block's Lagrangian Hessian
             outputs["B"] = np.array(optimizer.QN.B_k)
 
@@ -401,6 +448,32 @@ if __name__ == "__main__":
             return grad
 
 
+    # problem-level functions of the full x = [x1, s, x2] (block order)
+    def f_fn(x):
+        x1, x2 = x[0], x[2]
+        return x1**2 + x2**2 - 1.5 * x1 * x2
+
+    def phi_fn(x):
+        x1, s, x2 = x[0], x[1], x[2]
+        return jnp.atleast_1d(-1 * (x1**2 + x2**2) + 0.5**2 + s)
+
+    def psi_fn(x):
+        # every local inequality psi >= 0, in the order the subproblems output them:
+        # Subproblem1's finite bounds (lower then upper: just s >= 0), then Subproblem2's (none)
+        s = x[1]
+        return jnp.atleast_1d(s - 0.0)
+
+    def lagrangian(x, y, z):
+        return f_fn(x) + jnp.sum(y * phi_fn(x)) - jnp.sum(z * psi_fn(x))
+
+    # exact Hessian of the Lagrangian w.r.t. x (argument 0)
+    hessian = jax.jit(jax.hessian(lagrangian, argnums=0))
+
+    # grad f, phi, jac phi, psi, jac psi at any x, for the line search of the Newton step
+    @jax.jit
+    def kkt_terms(x):
+        return (jax.grad(f_fn)(x), phi_fn(x), jax.jacfwd(phi_fn)(x), psi_fn(x), jax.jacfwd(psi_fn)(x))
+
     v_init = np.array([-0.5, 0.0, 1.0])
 
     opt = QNC(subproblems=[Subproblem1(), # owns x1 and s
@@ -414,7 +487,9 @@ if __name__ == "__main__":
                 opt_tol=1e-4,
                 max_y=1e6,
                 max_outer_iter=100,
-                max_inner_iter=100)
+                max_inner_iter=100,
+                hessian=hessian,
+                kkt_terms=kkt_terms)
 
     opt.solve()
 
