@@ -3,6 +3,7 @@ from typing import Callable, Optional, Sequence
 import numpy as np
 from collections import defaultdict
 from scipy.linalg import block_diag
+from scipy.optimize import SR1
 
 class QNC():
 
@@ -60,12 +61,20 @@ class QNC():
         # the blocks' multipliers, then corrected by an accepted Newton step
         self.z = None
         self.w = None
-        self.B_blocks = [None] * len(subproblems) # Hessian approximation of each block's subproblem, (n_i, n_i)
+
+        # Hessian approximation setup
+        self.sr1_blocks = [SR1() for _ in subproblems] # per-subproblem SR1 of the Lagrangian Hessian
+        for sr1, sp in zip(self.sr1_blocks, subproblems):
+            sr1.initialize(len(self.x[sp.idx]), "hess") # sp.idx: the slice of x the subproblem owns
+
+        # globalization setup
         self._trial = None # (x, first-order y, z, w, theta) before the last Newton step, judged after the next sweep
         self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
         self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
-        self.history = defaultdict(list)
+        self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
 
+        # history of the iterates, functionals, and the residuals
+        self.history = defaultdict(list)
         self.history["x"].append(self.x.copy())
         # self.history["mu"].append(self.mu.copy())
         # self.history["y"].append(self.y.copy())
@@ -113,44 +122,33 @@ class QNC():
         self._trial = (self.x.copy(), first_order_y, self.z, self.w, theta)
         return self.x + dx, self.y + dy, self.z + dz, self.w + dw
 
-    def _globalize_tr_revert(self, dx, dy, dz, dw, first_order_y):
+    def _trust_region(self, dx, dy, dz, dw, first_order_y):
 
-        # Trust fraction alpha in [0, 1] between the first-order update (alpha = 0, ALBCD) and the Newton step (alpha = 1):
+        # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
         #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
-        # alpha grows when the last Newton step would have been good: the Newton target x + dx, y + dy computed now,
-        # from where the iterate went, agrees with the one predicted an iteration earlier
-        #     rho = |target - previous target| / |previous Newton step|   (x and y separately, the larger)
-        #     rho <= 1/4: alpha = min(1, max(2 alpha, 1/4)),   rho > 1/2: alpha = alpha / 4
-        # Revert test as in _globalize: a step after which theta did not decrease is undone and alpha /= 4
+        # The last step is judged after the block coordinate descent that followed it:
+        #     good  <=>  theta decreased and the Newton target computed now agrees with the one predicted last time
+        #                (rho = |target shift| / |last Newton step| <= 1/2)
+        #     alpha <- clip(2 alpha if good else alpha / 4, 1/16, 1)
+        # and a step after which theta did not decrease is undone (x back, y = first-order update there)
 
         theta = max(self.history["feasibility"][-1] / self.feas_tol,
                     self.history["optimality"][-1] / self.opt_tol)
+        target, step = np.concatenate([self.x + dx, self.y + dy]), np.concatenate([dx, dy])
 
         if self._trial is not None:
-            x0, y0, z0, w0, theta0 = self._trial
+            x0, y0, theta0, target0, step0 = self._trial
             self._trial = None
+            rho = np.linalg.norm(target - target0) / np.linalg.norm(step0)
+            self.alpha_tr = np.clip(self.alpha_tr * (2 if (rho <= 0.5 and theta < theta0) else 1 / 4), 1 / 16, 1.0)
             if not theta < theta0: # no decrease (or nan): undo the last step
-                self.alpha, self._target = self.alpha / 4, None
-                self._log(f"step rejected, alpha {self.alpha:.3g}")
-                return x0, y0, z0, w0
+                self._log(f"step rejected, alpha {self.alpha_tr:.3g}")
+                return x0, y0, self.z, self.w
 
-        tx, ty = self.x + dx, self.y + dy # Newton target
-        if self._target is not None:
-            tx0, ty0, ndx0, ndy0 = self._target
-            rho = max(np.max(np.abs(tx - tx0), initial=0) / (ndx0 + 1e-300),
-                      np.max(np.abs(ty - ty0), initial=0) / (ndy0 + 1e-300))
-            if rho <= 0.25:
-                self.alpha = min(1.0, max(2 * self.alpha, 0.25))
-            elif rho > 0.5:
-                self.alpha = self.alpha / 4
-        self._target = (tx, ty, np.max(np.abs(dx), initial=0), np.max(np.abs(dy), initial=0))
-
-        if self.alpha == 0.0: # first-order update, nothing to judge
-            return self.x, first_order_y, self.z, self.w
-
-        a = self.alpha
+        a = self.alpha_tr
         self._log(f"step fraction alpha {a:.3g}")
-        self._trial = (self.x.copy(), first_order_y, self.z, self.w, theta)
+        self._trial = (self.x.copy(), first_order_y, theta, target, step)
+        
         return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy), self.z + a * dz, self.w + a * dw
 
     def _newton_step(self, H, phi, gi, hi, jac_phi, jac_gi, jac_hi, grad):
@@ -192,6 +190,7 @@ class QNC():
             for j, subproblem in enumerate(self.subproblems):
 
                 outputs = {}
+                x_before = self.x.copy() # for the SR1 pair across this solve
                 subproblem.solve(self.x, self.y, self.mu, self.data, outputs)
                 self.x = outputs.pop("x")
                 # phi at the new x; none when unconstrained. A missing or wrong-sized phi fails the reshape
@@ -207,7 +206,14 @@ class QNC():
                 # the block's own local multipliers, one per gi (z) and per hi (w)
                 self.z_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("z"), dtype=float))
                 self.w_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("w"), dtype=float))
-                self.B_blocks[j] = np.atleast_2d(outputs.pop("B"))
+
+                # SR1 secant pair across this solve (the other blocks stay fixed during it): the block's augmented-Lagrangian
+                # gradient before and after, at the solve's final multipliers. Evaluated at y + mu phi and mu = 0, it leaves
+                # out the penalty's curvature J^T diag(mu) J, which the Newton step adds exactly
+                args = (self.y + self.mu * self.phi, np.zeros_like(self.mu), self.z_blocks[j], self.w_blocks[j], self.data)
+                g_before = subproblem.aug_lag_grad(x_before, *args)
+                g_after = subproblem.aug_lag_grad(self.x, *args)
+                self.sr1_blocks[j].update(self.x[subproblem.idx] - x_before[subproblem.idx], g_after - g_before)
 
                 self.data.update(outputs)  # any other output is shared through data
 
@@ -281,13 +287,20 @@ class QNC():
             aug_lag_grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data) for sp in self.subproblems]) # (n,)
 
             # augmented-Lagrangian Hessian
-            H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
+            # exact:
+            # H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
+            # approximate: each subproblem's SR1 approximation of f + (y + mu phi)^T phi + z^T gi + w^T hi on its own
+            # block, plus the penalty's exact Gauss-Newton term J^T diag(mu) J (couples the blocks)
+            H = np.zeros((self.x.size, self.x.size)) # (n, n)
+            for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
+                H[sp.idx, sp.idx] = sr1.get_matrix()
+            H += jac_phi.T @ (self.mu[:, None] * jac_phi)
 
             dx, dy, dz, dw = self._newton_step(H, self.phi, gi, hi, jac_phi, jac_gi, jac_hi, aug_lag_grad)
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
             # x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
-            x_new, y_new, z_new, w_new = self._globalize_tr_revert(dx, dy, dz, dw, first_order_y)
+            x_new, y_new, z_new, w_new = self._trust_region(dx, dy, dz, dw, first_order_y)
 
             # primal-dual update
             self.x = x_new
@@ -332,6 +345,8 @@ if __name__ == "__main__":
 
 
     class Subproblem1():
+
+        idx = slice(0, 2) # owns x1, s
 
         def objective(self, v, other, y, mu):
             x1 = v[0]
@@ -391,8 +406,6 @@ if __name__ == "__main__":
             # (finite) lower then upper bounds, the same order as gi (no general constraints here)
             outputs["z"] = np.asarray(optimizer.results['pi'], dtype=float)[:outputs["gi"].size]
             outputs["w"] = np.zeros(0)
-            # OpenSQP's final damped-BFGS approximation of this block's Lagrangian Hessian
-            outputs["B"] = np.array(optimizer.QN.B_k)
 
         def phi(self, v, other):
             x1, s = v[0], v[1]
@@ -421,8 +434,23 @@ if __name__ == "__main__":
             grad = v - proj
             return grad
 
+        def aug_lag_grad(self, x, y, mu, z, w, data) -> np.ndarray:
+
+            # raw (unprojected) gradient w.r.t. this block's variables (x1, s) of its Lagrangian
+            #     objective(v; y, mu) + z^T gi(v) + w^T hi(v)
+            # at the given local multipliers. gi = [0 - s] (the bound s >= 0, in solve's order), no hi
+
+            v = jnp.asarray(x[:2])
+            other = jnp.asarray(x[2:])
+            grad_f = np.asarray(jax.grad(self.objective)(v, other, y, mu))
+            jac_gi = np.array([[0.0, -1.0]])
+
+            return grad_f + jac_gi.T @ np.asarray(z, dtype=float)
+
 
     class Subproblem2():
+
+        idx = slice(2, 3) # owns x2
 
         def objective(self, v, other, y, mu):
             x2 = v[0]
@@ -468,8 +496,6 @@ if __name__ == "__main__":
             outputs["jac_hi"] = np.zeros((0, v_new.size))
             outputs["z"] = np.zeros(0)
             outputs["w"] = np.zeros(0)
-            # OpenSQP's final damped-BFGS approximation of this block's Lagrangian Hessian
-            outputs["B"] = np.array(optimizer.QN.B_k)
 
         def phi(self, v, other):
             x2 = v[0]
@@ -497,6 +523,16 @@ if __name__ == "__main__":
             proj = np.clip(v - grad_f, self._xl, self._xu)
             grad = v - proj
             return grad
+
+        def aug_lag_grad(self, x, y, mu, z, w, data) -> np.ndarray:
+
+            # raw (unprojected) gradient w.r.t. this block's variable (x2) of its Lagrangian
+            # objective(v; y, mu) + z^T gi(v) + w^T hi(v); this block has no local constraints
+
+            v = jnp.asarray(x[2:])
+            other = jnp.asarray(x[:2])
+
+            return np.asarray(jax.grad(self.objective)(v, other, y, mu))
 
 
     # problem-level functions of the full x = [x1, s, x2] (block order)

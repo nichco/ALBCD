@@ -116,7 +116,6 @@ class Arc:
         # c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
         outputs["z"] = pi[hi.size:]
         outputs["w"] = -pi[:hi.size]
-        outputs["B"] = np.array(optimizer.QN.B_k)            # OpenSQP's BFGS Lagrangian Hessian, (nv, nv)
 
     def gradient(self, x, y, mu, data):
         """Lagrangian gradient (least-squares local multipliers) projected onto the bounds."""
@@ -125,6 +124,12 @@ class Arc:
         J = np.asarray(self.jac_psi(v))
         lam = np.linalg.lstsq(J.T, g, rcond=None)[0]
         return v - np.clip(v - (g - J.T @ lam), xl, xu)
+
+    def aug_lag_grad(self, x, y, mu, z, w, data):
+        """Raw (unprojected) gradient of this arc's Lagrangian m dt_i + y^T phi + mu/2 |phi|^2 + z^T gi + w^T psi
+        w.r.t. its variables, at the given local multipliers z (bounds) and w (psi)."""
+        v = x[self.idx]
+        return np.asarray(self.grad(v, x, y, mu)) + self.jac_gi.T @ z + np.asarray(self.jac_psi(v)).T @ w
 
 
 # initial guess: thrust angle swept linearly from 70 to -50 deg over tf = 0.6, states marched
