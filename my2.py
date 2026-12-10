@@ -23,21 +23,11 @@ class QNC():
                  kappa: float = 10.0,
                  verbose: bool = True,
                  hessian: Optional[Callable] = None,
-                 kkt_terms: Optional[Callable] = None,
                  ):
 
         self.subproblems = subproblems
-        # hessian(x, y, z, w, mu) -> (n, n) Hessian of the augmented Lagrangian
-        # L_A = f + y^T phi + mu/2 |phi|^2 + z^T gi + w^T hi w.r.t. all of x, used in the Newton step.
-        # It keeps the penalty term so it matches the subproblems' gradient(), which includes it. gi(x) <= 0 lists every local inequality and
-        # hi(x) = 0 every local equality, each in the order the subproblems' gi / hi outputs are
-        # concatenated (block order).
-        if hessian is None: raise ValueError("QNC needs hessian(x, y, z, w, mu) for the Newton step")
+        # hessian(x, y, z, w, mu) -> (n, n) Hessian of the augmented Lagrangian w.r.t x
         self.hessian = hessian
-        # kkt_terms(x) -> (grad f, phi, jac phi, gi, jac gi, hi, jac hi) at any x, all w.r.t. the
-        # full x. Used only by the globalization, to evaluate the KKT residual at the trial point.
-        if kkt_terms is None: raise ValueError("QNC needs kkt_terms(x) for the Newton step globalization")
-        self.kkt_terms = kkt_terms
         self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
         self.data = {} if data0 is None else dict(data0) # other quantities shared between subproblems; never holds x, y, mu or phi
         self.tf = None
@@ -76,10 +66,6 @@ class QNC():
         self.history["x"].append(self.x.copy())
         # self.history["mu"].append(self.mu.copy())
         # self.history["y"].append(self.y.copy())
-        
-        # damped-BFGS approximation of the Hessian of f + y^T phi w.r.t. all variables
-        # self.B = BFGS(exception_strategy="damp_update", init_scale="auto")
-        # self.B.initialize(self.x.size, "hess")
 
     def _log(self, msg: str) -> None:
         if self.verbose: print(msg)
@@ -100,19 +86,12 @@ class QNC():
 
         return y_new
 
-    def _kkt_residual(self, x, y, z, w) -> np.ndarray:
-        # KKT residual of the squared-slack problem at any (x, y, z, w), from the problem-level kkt_terms,
-        # with the slack recomputed from x as t = sqrt(max(-gi, 0)) (as in _newton_step):
-        #   [grad f + J_phi^T y + J_gi^T z + J_hi^T w ;  2 z t ;  phi ;  gi + t^2 ;  hi]
-        # gi + t^2 = max(gi, 0) then measures violation of gi <= 0, and 2 z t complementarity.
-        grad_f, phi, jac_phi, gi, jac_gi, hi, jac_hi = (np.atleast_1d(np.asarray(a, dtype=float)) for a in self.kkt_terms(x))
-        jac_phi = jac_phi.reshape(phi.size, x.size)
-        jac_gi, jac_hi = jac_gi.reshape(gi.size, x.size), jac_hi.reshape(hi.size, x.size)
-        t = np.sqrt(np.maximum(-gi, 0.0))
-        return np.concatenate([grad_f + jac_phi.T @ y + jac_gi.T @ z + jac_hi.T @ w,
-                               2 * z * t, phi, gi + t**2, hi])
+    def _pd_ify():
 
-    def _globalization(self, dx, dy, dz, dw, first_order_y):
+        return
+
+    def _globalize(self, dx, dy, dz, dw, first_order_y):
+        """
 
         # Accept/reject test of the Newton step. The step is accepted if it reduces the KKT residual norm;
         # otherwise it is rejected, and the first-order multiplier update is used instead
@@ -130,6 +109,9 @@ class QNC():
 
         self._log(f"newton step rejected (KKT residual {np.linalg.norm(F0):.3e} -> {np.linalg.norm(F_new):.3e}), first-order y update")
         return x, first_order_y, z, w
+        """
+
+        return
 
     def _newton_step(self, H, phi, gi, hi, jac_phi, jac_gi, jac_hi, grad):
         
@@ -175,12 +157,13 @@ class QNC():
                 # phi at the new x; none when unconstrained. A missing or wrong-sized phi fails the reshape
                 self.phi = np.array(outputs.pop("phi", []), dtype=float).reshape(self.mu.shape)
 
-                # per-block Jacobians and local constraints; gi and hi may be zero-length
+                # local constraints and their Jacobians may be zero-length
                 self.jac_phi_blocks[j] = np.atleast_2d(outputs.pop("jac_phi"))
                 self.gi_blocks[j] = np.atleast_1d(outputs.pop("gi"))
                 self.jac_gi_blocks[j] = np.atleast_2d(outputs.pop("jac_gi"))
                 self.hi_blocks[j] = np.atleast_1d(outputs.pop("hi"))
                 self.jac_hi_blocks[j] = np.atleast_2d(outputs.pop("jac_hi"))
+
                 # the block's own local multipliers, one per gi (z) and per hi (w)
                 self.z_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("z"), dtype=float))
                 self.w_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("w"), dtype=float))
@@ -250,45 +233,27 @@ class QNC():
             jac_hi = block_diag(*self.jac_hi_blocks) # (n_h, n)
             jac_phi = np.hstack(self.jac_phi_blocks) # (n_phi, n)
 
-            # if self.z is None: self.z = np.zeros(gi.size)
-            # if self.w is None: self.w = np.zeros(hi.size)
-            # base local multipliers: the ones the blocks' gradient() uses, so dz and dw from the
-            # Newton step correct exactly the multipliers inside grad
+            # local constraint multipliers
             self.z = np.concatenate(self.z_blocks) # (n_g,)
             self.w = np.concatenate(self.w_blocks) # (n_h,)
 
-            # # raw (unprojected) gradient of each block's augmented Lagrangian at the current x,
-            # # in block order, so earlier blocks see the effect of later ones
-            # grad_aug = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data, project=False)
-            #                            for sp in self.subproblems]) # (n,)
-            # # grad_x L_A = grad f + J^T (y + mu phi), so the Lagrangian gradient drops the penalty term
-            # grad = grad_aug - jac_phi.T @ (self.mu * self.phi) # (n,), grad_x L(x, y)
+            # augmented-Lagrangian gradient
+            aug_lag_grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data) for sp in self.subproblems]) # (n,)
 
-            # full Lagrangian gradient of each subproblem w.r.t. its own variables at the current x
-            # (local constraints and bounds with the subproblem's own multipliers, penalty term
-            # included), in block order, so earlier blocks see the effect of later ones
-            grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data)
-                                   for sp in self.subproblems]) # (n,)
-
-            # exact Hessian of the Lagrangian L = f + y^T phi + z^T gi + w^T hi at the current
-            # x, y, z and w (z and w from the previous Newton step)
-            # H = np.asarray(self.hessian(self.x, self.y, self.z, self.w), dtype=float) # (n, n)
-            # augmented-Lagrangian Hessian (penalty term included, as in grad)
+            # augmented-Lagrangian Hessian
             H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
 
-            dx, dy, dz, dw = self._newton_step(H, self.phi, gi, hi, jac_phi, jac_gi, jac_hi, grad)
+            dx, dy, dz, dw = self._newton_step(H, self.phi, gi, hi, jac_phi, jac_gi, jac_hi, aug_lag_grad)
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
-            x_new, y_new, z_new, w_new = self._globalization(dx, dy, dz, dw, first_order_y)
+            x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
 
-            # self.y = first_order_y
-            # self.y = second_order_y
-
-            # primal-dual update; the next sweep starts its block solves from x_new
+            # primal-dual update
             self.x = x_new
             self.y = y_new
             self.z = z_new # kept for the Hessian and the slack rows of the next step (unchanged on rejection)
             self.w = w_new # kept for the Hessian of the next step (unchanged on rejection)
+
             self.history["x"].append(self.x.copy())
 
 
@@ -512,23 +477,14 @@ if __name__ == "__main__":
         # every local equality hi = 0, in the order the subproblems output them (none here)
         return jnp.zeros(0)
 
-    # def lagrangian(x, y, z, w):
-    #     return f_fn(x) + jnp.sum(y * phi_fn(x)) + jnp.sum(z * gi_fn(x)) + jnp.sum(w * hi_fn(x))
+    def augmented_lagrangian(x, y, z, w, mu):
 
-    def lagrangian(x, y, z, w, mu):
-        # augmented Lagrangian, penalty term included to match the subproblems' gradient()
         phi = phi_fn(x)
-        return (f_fn(x) + jnp.sum(y * phi) + 0.5 * jnp.sum(mu * phi**2)
-                + jnp.sum(z * gi_fn(x)) + jnp.sum(w * hi_fn(x)))
+
+        return (f_fn(x) + jnp.sum(y * phi) + 0.5 * jnp.sum(mu * phi**2) + jnp.sum(z * gi_fn(x)) + jnp.sum(w * hi_fn(x)))
 
     # exact Hessian of the (augmented) Lagrangian w.r.t. x (argument 0)
-    hessian = jax.jit(jax.hessian(lagrangian, argnums=0))
-
-    # grad f, phi, jac phi, gi, jac gi, hi, jac hi at any x, for the globalization of the Newton step
-    @jax.jit
-    def kkt_terms(x):
-        return (jax.grad(f_fn)(x), phi_fn(x), jax.jacfwd(phi_fn)(x),
-                gi_fn(x), jax.jacfwd(gi_fn)(x), hi_fn(x), jax.jacfwd(hi_fn)(x))
+    hessian = jax.jit(jax.hessian(augmented_lagrangian, argnums=0))
 
     v_init = np.array([-0.5, 0.0, 1.0])
 
@@ -544,8 +500,7 @@ if __name__ == "__main__":
                 max_y=1e6,
                 max_outer_iter=100,
                 max_inner_iter=100,
-                hessian=hessian,
-                kkt_terms=kkt_terms)
+                hessian=hessian)
 
     opt.solve()
 
