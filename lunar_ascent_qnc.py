@@ -59,16 +59,16 @@ def phi(x):
                             for j in range(N - 1)])
 
 
-def lagrangian(x, y, z, w, mu):
-    """Augmented Lagrangian of the full problem; z and w multiply every arc's gi and psi, in arc order."""
-    v = x.reshape(N, nv)
-    c = phi(x)
-    g = jnp.concatenate([gi(v[i]) for i in range(N)])
-    h = jnp.concatenate([psi(v[i], i) for i in range(N)])
-    return m * jnp.sum(v[:, 4]) + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2) + jnp.sum(z * g) + jnp.sum(w * h)
+# def lagrangian(x, y, z, w, mu):
+#     """Augmented Lagrangian of the full problem; z and w multiply every arc's gi and psi, in arc order."""
+#     v = x.reshape(N, nv)
+#     c = phi(x)
+#     g = jnp.concatenate([gi(v[i]) for i in range(N)])
+#     h = jnp.concatenate([psi(v[i], i) for i in range(N)])
+#     return m * jnp.sum(v[:, 4]) + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2) + jnp.sum(z * g) + jnp.sum(w * h)
 
 
-hessian = jax.jit(jax.hessian(lagrangian))  # w.r.t. x, (N nv, N nv)
+# hessian = jax.jit(jax.hessian(lagrangian))  # w.r.t. x, (N nv, N nv)
 
 
 class Arc:
@@ -154,7 +154,8 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           opt_tol=3e-4,
           max_outer_iter=200,
           max_inner_iter=100,
-          hessian=hessian)
+        #   hessian=hessian
+          )
 opt.solve()
 
 v = opt.x.reshape(N, nv)

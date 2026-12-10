@@ -23,12 +23,11 @@ class QNC():
                  max_y: float = 1e6,
                  kappa: float = 10.0,
                  verbose: bool = True,
-                 hessian: Optional[Callable] = None,
+                #  hessian: Optional[Callable] = None,
                  ):
 
         self.subproblems = subproblems
-        # hessian(x, y, z, w, mu) -> (n, n) Hessian of the augmented Lagrangian w.r.t x
-        self.hessian = hessian
+        # self.hessian = hessian
         self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
         self.data = {} if data0 is None else dict(data0) # other quantities shared between subproblems; never holds x, y, mu or phi
         self.tf = None
@@ -72,6 +71,7 @@ class QNC():
         self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
         self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
         self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
+        self.switch = 1e3 # _globalize_2_phase: Newton once feas <= switch * feas_tol and opt <= switch * opt_tol
 
         # history of the iterates, functionals, and the residuals
         self.history = defaultdict(list)
@@ -151,35 +151,134 @@ class QNC():
         
         return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy), self.z + a * dz, self.w + a * dw
 
-    def _newton_step(self, H, phi, gi, hi, jac_phi, jac_gi, jac_hi, grad):
-        
-        # Primal-dual Newton step with squared slacks on the local inequalities so active-set tracking isn't required
-        # every gi <= 0 is written as the equality gi + t^2 = 0 with a free slack t, 
+    def _globalize_2_phase(self):
 
-        x, z, w = self.x, self.z, self.w
-        nx, n_phi, n_g, n_h = x.size, len(phi), len(gi), len(hi)
+        # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
+        #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
+        #   theta <= switch: full primal-dual Newton step
+        # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
 
-        t = np.sqrt(np.maximum(-gi, 0.0)) # slack of each local inequality
-        z_t = np.maximum(z, 1e-10) # floor
+        theta = max(self.history["feasibility"][-1] / self.feas_tol,
+                    self.history["optimality"][-1] / self.opt_tol)
 
-        # unknowns, in order: dx, dt, dy, dz, dw
+        if theta > self.switch:
+            return self.x, self._update_y(self.y, self.mu, self.phi), self.z, self.w
+
+        dx, dy, dz, dw = self._newton_step()
+        return self.x + dx, self.y + dy, self.z + dz, self.w + dw
+
+    # def _newton_step(self):
+
+    #     # Primal-dual Newton step on the KKT conditions of the full problem, assembled from the blocks' latest outputs
+    #     # Squared slacks on the local inequalities so active-set tracking isn't required:
+    #     # every gi <= 0 is written as the equality gi + t^2 = 0 with a free slack t
+
+    #     # local constraints of all blocks; their Jacobians are block-diagonal since each is local
+    #     gi = np.concatenate(self.gi_blocks) # (n_g,), every local inequality gi <= 0, can be (0,)
+    #     jac_gi = block_diag(*self.jac_gi_blocks) # (n_g, n)
+    #     hi = np.concatenate(self.hi_blocks) # (n_h,), every local equality hi = 0, can be (0,)
+    #     jac_hi = block_diag(*self.jac_hi_blocks) # (n_h, n)
+    #     jac_phi = np.hstack(self.jac_phi_blocks) # (n_phi, n)
+    #     phi = self.phi # (n_phi,)
+
+    #     # local constraint multipliers from the blocks' latest solves
+    #     self.z = np.concatenate(self.z_blocks) # (n_g,)
+    #     self.w = np.concatenate(self.w_blocks) # (n_h,)
+
+    #     # augmented-Lagrangian gradient
+    #     grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data) for sp in self.subproblems]) # (n,)
+
+    #     # augmented-Lagrangian Hessian
+    #     # exact:
+    #     # H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
+    #     # approximate: each subproblem's SR1 approximation of f + (y + mu phi)^T phi + z^T gi + w^T hi on its own
+    #     # block, plus the penalty's exact Gauss-Newton term J^T diag(mu) J (couples the blocks)
+    #     H = np.zeros((self.x.size, self.x.size)) # (n, n)
+    #     for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
+    #         H[sp.idx, sp.idx] = sr1.get_matrix()
+    #     H += jac_phi.T @ (self.mu[:, None] * jac_phi)
+
+    #     x, z, w = self.x, self.z, self.w
+    #     nx, n_phi, n_g, n_h = x.size, len(phi), len(gi), len(hi)
+
+    #     t = np.sqrt(np.maximum(-gi, 0.0)) # slack of each local inequality
+    #     z_t = np.maximum(z, 1e-10) # floor
+
+    #     # unknowns, in order: dx, dt, dy, dz, dw
+    #     O = np.zeros
+    #     A = np.block([[H,              O((nx, n_g)),     jac_phi.T,         jac_gi.T,          jac_hi.T],
+    #                   [O((n_g, nx)),   np.diag(2 * z_t), O((n_g, n_phi)),   np.diag(2 * t),    O((n_g, n_h))],
+    #                   [jac_phi,        O((n_phi, n_g)),  O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
+    #                   [jac_gi,         np.diag(2 * t),   O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
+    #                   [jac_hi,         O((n_h, n_g)),    O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]])
+
+    #     F = np.concatenate([grad, 2 * z * t, phi, gi + t**2, hi])
+
+    #     ans = np.linalg.solve(A, -F)
+
+    #     i = np.cumsum([nx, n_g, n_phi, n_g])
+    #     dx = ans[:i[0]]
+    #     # dt = ans[i[0]:i[1]] # slack step; not needed, t is recomputed from x
+    #     dy = ans[i[1]:i[2]] # delta y newton multiplier update
+    #     dz = ans[i[2]:i[3]] # delta z local inequality multiplier update
+    #     dw = ans[i[3]:] # delta w local equality multiplier update
+
+    #     return dx, dy, dz, dw
+
+    def _newton_step(self):
+
+        # local constraints
+        gi = np.concatenate(self.gi_blocks)
+        jac_gi = block_diag(*self.jac_gi_blocks)
+        hi = np.concatenate(self.hi_blocks)
+        jac_hi = block_diag(*self.jac_hi_blocks)
+        jac_phi = np.hstack(self.jac_phi_blocks)
+        phi = self.phi
+
+        # local constraint multipliers
+        self.z = np.concatenate(self.z_blocks)
+        self.w = np.concatenate(self.w_blocks)
+
+        # retain only active inequalities
+        active = gi >= -1e-8
+        gi = gi[active]
+        jac_gi = jac_gi[active, :]
+
+        # augmented-Lagrangian gradient
+        grad = np.concatenate([
+            sp.gradient(self.x, self.y, self.mu, self.data)
+            for sp in self.subproblems
+        ])
+
+        # augmented-Lagrangian Hessian
+        H = np.zeros((self.x.size, self.x.size))
+        for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
+            H[sp.idx, sp.idx] = sr1.get_matrix()
+        H += jac_phi.T @ (self.mu[:, None] * jac_phi)
+
+        nx, n_phi, n_g, n_h = self.x.size, len(phi), len(gi), len(hi)
         O = np.zeros
-        A = np.block([[H,              O((nx, n_g)),     jac_phi.T,         jac_gi.T,          jac_hi.T],
-                      [O((n_g, nx)),   np.diag(2 * z_t), O((n_g, n_phi)),   np.diag(2 * t),    O((n_g, n_h))],
-                      [jac_phi,        O((n_phi, n_g)),  O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
-                      [jac_gi,         np.diag(2 * t),   O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
-                      [jac_hi,         O((n_h, n_g)),    O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]])
 
-        F = np.concatenate([grad, 2 * z * t, phi, gi + t**2, hi])
+        # unknowns: dx, dy, dz_active, dw
+        A = np.block([
+            [H,              jac_phi.T,         jac_gi.T,          jac_hi.T],
+            [jac_phi,        O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
+            [jac_gi,         O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
+            [jac_hi,         O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]
+        ])
 
+        F = np.concatenate([grad, phi, gi, hi])
         ans = np.linalg.solve(A, -F)
 
-        i = np.cumsum([nx, n_g, n_phi, n_g])
+        i = np.cumsum([nx, n_phi, n_g])
         dx = ans[:i[0]]
-        # dt = ans[i[0]:i[1]] # slack step; not needed, t is recomputed from x
-        dy = ans[i[1]:i[2]] # delta y newton multiplier update
-        dz = ans[i[2]:i[3]] # delta z local inequality multiplier update
-        dw = ans[i[3]:] # delta w local equality multiplier update
+        dy = ans[i[0]:i[1]]
+        dz_active = ans[i[1]:i[2]]
+        dw = ans[i[2]:]
+
+        # restore the original multiplier vector shape
+        dz = np.zeros_like(self.z)
+        dz[active] = dz_active
 
         return dx, dy, dz, dw
 
@@ -272,31 +371,8 @@ class QNC():
 
             first_order_y = self._update_y(self.y, self.mu, self.phi)
 
-            # local constraints of all blocks; their Jacobians are block-diagonal since each is local
-            gi = np.concatenate(self.gi_blocks) # (n_g,), every local inequality gi <= 0, can be (0,)
-            jac_gi = block_diag(*self.jac_gi_blocks) # (n_g, n)
-            hi = np.concatenate(self.hi_blocks) # (n_h,), every local equality hi = 0, can be (0,)
-            jac_hi = block_diag(*self.jac_hi_blocks) # (n_h, n)
-            jac_phi = np.hstack(self.jac_phi_blocks) # (n_phi, n)
-
-            # local constraint multipliers
-            self.z = np.concatenate(self.z_blocks) # (n_g,)
-            self.w = np.concatenate(self.w_blocks) # (n_h,)
-
-            # augmented-Lagrangian gradient
-            aug_lag_grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data) for sp in self.subproblems]) # (n,)
-
-            # augmented-Lagrangian Hessian
-            # exact:
-            # H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
-            # approximate: each subproblem's SR1 approximation of f + (y + mu phi)^T phi + z^T gi + w^T hi on its own
-            # block, plus the penalty's exact Gauss-Newton term J^T diag(mu) J (couples the blocks)
-            H = np.zeros((self.x.size, self.x.size)) # (n, n)
-            for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
-                H[sp.idx, sp.idx] = sr1.get_matrix()
-            H += jac_phi.T @ (self.mu[:, None] * jac_phi)
-
-            dx, dy, dz, dw = self._newton_step(H, self.phi, gi, hi, jac_phi, jac_gi, jac_hi, aug_lag_grad)
+            # primal-dual Newton step, assembled from the blocks' latest outputs
+            dx, dy, dz, dw = self._newton_step()
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
             # x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
@@ -534,7 +610,7 @@ if __name__ == "__main__":
 
             return np.asarray(jax.grad(self.objective)(v, other, y, mu))
 
-
+    """
     # problem-level functions of the full x = [x1, s, x2] (block order)
     def f_fn(x):
         x1, x2 = x[0], x[2]
@@ -562,6 +638,7 @@ if __name__ == "__main__":
 
     # exact Hessian of the (augmented) Lagrangian w.r.t. x (argument 0)
     hessian = jax.jit(jax.hessian(augmented_lagrangian, argnums=0))
+    """
 
     v_init = np.array([-0.5, 0.0, 1.0])
 
@@ -577,7 +654,8 @@ if __name__ == "__main__":
                 max_y=1e6,
                 max_outer_iter=100,
                 max_inner_iter=100,
-                hessian=hessian)
+                # hessian=hessian
+                )
 
     opt.solve()
 
