@@ -61,6 +61,9 @@ class QNC():
         self.z = None
         self.w = None
         self.B_blocks = [None] * len(subproblems) # Hessian approximation of each block's subproblem, (n_i, n_i)
+        self._trial = None # (x, first-order y, z, w, theta) before the last Newton step, judged after the next sweep
+        self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
+        self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
         self.history = defaultdict(list)
 
         self.history["x"].append(self.x.copy())
@@ -86,32 +89,69 @@ class QNC():
 
         return y_new
 
-    def _pd_ify():
-
-        return
+    # def _pd_ify(self, A, eps=1e-8):
+    #     lam, V = np.linalg.eigh(0.5 * (A + A.T)) # symmetrize first just in case
+    #     return (V * np.maximum(np.abs(lam), eps)) @ V.T
 
     def _globalize(self, dx, dy, dz, dw, first_order_y):
-        """
 
-        # Accept/reject test of the Newton step. The step is accepted if it reduces the KKT residual norm;
-        # otherwise it is rejected, and the first-order multiplier update is used instead
-        # (no primal update; the local multipliers z and w are kept).
+        # Test: the Newton step is taken and judged by the subsequent block coordinate descent loop
+        # If optimality did not decrease, the step is reverted
+        # x returns to the point before the step and
+        # y takes the first-order multiplier update there
 
-        x, y, z, w = self.x, self.y, self.z, self.w
-        x_new, y_new, z_new, w_new = x + dx, y + dy, z + dz, w + dw
+        theta = max(self.history["feasibility"][-1] / self.feas_tol, 
+                    self.history["optimality"][-1] / self.opt_tol)
 
-        F0 = self._kkt_residual(x, y, z, w)
-        F_new = self._kkt_residual(x_new, y_new, z_new, w_new)
+        if self._trial is not None:
+            x0, y0, z0, w0, theta0 = self._trial
+            self._trial = None
+            if not theta < theta0: # no decrease (or nan): undo the last Newton step
+                self._log(f"newton step rejected")
+                return x0, y0, z0, w0
 
-        if np.all(np.isfinite(F_new)) and np.linalg.norm(F_new) < np.linalg.norm(F0):
-            self._log(f"newton step accepted (KKT residual {np.linalg.norm(F0):.3e} -> {np.linalg.norm(F_new):.3e})")
-            return x_new, y_new, z_new, w_new
+        self._trial = (self.x.copy(), first_order_y, self.z, self.w, theta)
+        return self.x + dx, self.y + dy, self.z + dz, self.w + dw
 
-        self._log(f"newton step rejected (KKT residual {np.linalg.norm(F0):.3e} -> {np.linalg.norm(F_new):.3e}), first-order y update")
-        return x, first_order_y, z, w
-        """
+    def _globalize_tr_revert(self, dx, dy, dz, dw, first_order_y):
 
-        return
+        # Trust fraction alpha in [0, 1] between the first-order update (alpha = 0, ALBCD) and the Newton step (alpha = 1):
+        #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
+        # alpha grows when the last Newton step would have been good: the Newton target x + dx, y + dy computed now,
+        # from where the iterate went, agrees with the one predicted an iteration earlier
+        #     rho = |target - previous target| / |previous Newton step|   (x and y separately, the larger)
+        #     rho <= 1/4: alpha = min(1, max(2 alpha, 1/4)),   rho > 1/2: alpha = alpha / 4
+        # Revert test as in _globalize: a step after which theta did not decrease is undone and alpha /= 4
+
+        theta = max(self.history["feasibility"][-1] / self.feas_tol,
+                    self.history["optimality"][-1] / self.opt_tol)
+
+        if self._trial is not None:
+            x0, y0, z0, w0, theta0 = self._trial
+            self._trial = None
+            if not theta < theta0: # no decrease (or nan): undo the last step
+                self.alpha, self._target = self.alpha / 4, None
+                self._log(f"step rejected, alpha {self.alpha:.3g}")
+                return x0, y0, z0, w0
+
+        tx, ty = self.x + dx, self.y + dy # Newton target
+        if self._target is not None:
+            tx0, ty0, ndx0, ndy0 = self._target
+            rho = max(np.max(np.abs(tx - tx0), initial=0) / (ndx0 + 1e-300),
+                      np.max(np.abs(ty - ty0), initial=0) / (ndy0 + 1e-300))
+            if rho <= 0.25:
+                self.alpha = min(1.0, max(2 * self.alpha, 0.25))
+            elif rho > 0.5:
+                self.alpha = self.alpha / 4
+        self._target = (tx, ty, np.max(np.abs(dx), initial=0), np.max(np.abs(dy), initial=0))
+
+        if self.alpha == 0.0: # first-order update, nothing to judge
+            return self.x, first_order_y, self.z, self.w
+
+        a = self.alpha
+        self._log(f"step fraction alpha {a:.3g}")
+        self._trial = (self.x.copy(), first_order_y, self.z, self.w, theta)
+        return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy), self.z + a * dz, self.w + a * dw
 
     def _newton_step(self, H, phi, gi, hi, jac_phi, jac_gi, jac_hi, grad):
         
@@ -246,7 +286,8 @@ class QNC():
             dx, dy, dz, dw = self._newton_step(H, self.phi, gi, hi, jac_phi, jac_gi, jac_hi, aug_lag_grad)
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
-            x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
+            # x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
+            x_new, y_new, z_new, w_new = self._globalize_tr_revert(dx, dy, dz, dw, first_order_y)
 
             # primal-dual update
             self.x = x_new

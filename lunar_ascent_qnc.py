@@ -1,17 +1,3 @@
-"""Braun's lunar ascent problem solved with QNC: a test of QNC with many local constraints.
-
-Minimum-time planar ascent from the lunar surface to a 120 nm circular orbit (Braun, PhD
-thesis, Stanford, 1996, Section 6.2), in normalized units with thrust acceleration a = 3:
-
-    xdot = u,  ydot = v,  udot = a cos(beta),  vdot = a sin(beta) - 1
-
-Midpoint collocation on s = 24 segments of duration dt, split into 3 arcs of m = 8 segments.
-Arc i owns v_i = [X_i (4), dt_i, Xdot_i (4m), beta_i (m)]: its start state, its copy of dt, its
-segment slopes and its midpoint thrust angles.
-    local constraints psi_i: midpoint defects (+ initial state on arc 0, final state on arc 2)
-    coupling constraints phi: state continuity and equal dt at the two arc boundaries
-"""
-
 import contextlib
 import io
 import numpy as np
@@ -19,7 +5,7 @@ import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import modopt as mo
-from my_qnc import QNC
+from my2 import QNC
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -32,6 +18,7 @@ X_final = jnp.array([yf, np.sqrt(yf), 0.0])  # [y, u, v] in orbit (x is free)
 
 xl, xu = np.full(nv, -np.inf), np.full(nv, np.inf)
 xl[4], xu[4] = 1e-4, 1.0  # only dt is bounded
+lb, ub = np.where(np.isfinite(xl))[0], np.where(np.isfinite(xu))[0]  # finite bounds
 
 
 def eom(X, beta):
@@ -60,11 +47,28 @@ def psi(v, i):
     return jnp.concatenate(con)
 
 
+def gi(v):
+    """Local inequality constraints of an arc (<= 0): its finite bounds, lower then upper (OpenSQP's order)."""
+    return jnp.concatenate([xl[lb] - v[lb], v[ub] - xu[ub]])
+
+
 def phi(x):
     """Coupling constraints (= 0)."""
     v = x.reshape(N, nv)
     return jnp.concatenate([jnp.append(states(v[j])[-1] - v[j + 1, :4], v[j, 4] - v[j + 1, 4])
                             for j in range(N - 1)])
+
+
+def lagrangian(x, y, z, w, mu):
+    """Augmented Lagrangian of the full problem; z and w multiply every arc's gi and psi, in arc order."""
+    v = x.reshape(N, nv)
+    c = phi(x)
+    g = jnp.concatenate([gi(v[i]) for i in range(N)])
+    h = jnp.concatenate([psi(v[i], i) for i in range(N)])
+    return m * jnp.sum(v[:, 4]) + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2) + jnp.sum(z * g) + jnp.sum(w * h)
+
+
+hessian = jax.jit(jax.hessian(lagrangian))  # w.r.t. x, (N nv, N nv)
 
 
 class Arc:
@@ -83,6 +87,7 @@ class Arc:
         self.psi = jax.jit(lambda v: psi(v, i))
         self.jac_psi = jax.jit(jax.jacfwd(lambda v: psi(v, i)))
         self.jac_phi = jax.jit(jax.jacfwd(phi_v))
+        self.jac_gi = np.vstack([-np.eye(nv)[lb], np.eye(nv)[ub]])  # constant: the bounds are linear
 
     def solve(self, x, y, mu, data, outputs):
         x, y, mu = jnp.asarray(x), jnp.asarray(y), jnp.asarray(mu)
@@ -97,12 +102,20 @@ class Arc:
             optimizer.solve()
         v = jnp.asarray(optimizer.results["x"])
         x_new = x.at[self.idx].set(v)
+        hi = np.asarray(self.psi(v))
+        pi = np.asarray(optimizer.results["pi"])  # [equalities, lower bounds, upper bounds]
 
         outputs["x"] = np.asarray(x_new)
         outputs["phi"] = np.asarray(phi(x_new))
         outputs["jac_phi"] = np.asarray(self.jac_phi(v, x))  # (n_phi, nv)
-        outputs["psi"] = np.asarray(self.psi(v))
-        outputs["jac_psi"] = np.asarray(self.jac_psi(v))     # (n_psi_i, nv)
+        outputs["gi"] = np.asarray(gi(v))                     # dt bounds, <= 0
+        outputs["jac_gi"] = self.jac_gi                       # (n_gi, nv)
+        outputs["hi"] = hi                                    # psi = 0
+        outputs["jac_hi"] = np.asarray(self.jac_psi(v))      # (n_hi, nv)
+        # multipliers of the Lagrangian f + z^T gi + w^T hi. OpenSQP's Lagrangian is f - pi^T c with
+        # c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
+        outputs["z"] = pi[hi.size:]
+        outputs["w"] = -pi[:hi.size]
         outputs["B"] = np.array(optimizer.QN.B_k)            # OpenSQP's BFGS Lagrangian Hessian, (nv, nv)
 
     def gradient(self, x, y, mu, data):
@@ -135,7 +148,8 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           feas_tol=1e-6,
           opt_tol=3e-4,
           max_outer_iter=200,
-          max_inner_iter=100)
+          max_inner_iter=100,
+          hessian=hessian)
 opt.solve()
 
 v = opt.x.reshape(N, nv)
