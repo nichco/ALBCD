@@ -63,6 +63,10 @@ class QNC():
         self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
         self.switch = 1e3 # _globalize_2_phase: Newton once feas <= switch * feas_tol and opt <= switch * opt_tol
 
+        # new glob setup
+        self._prev = None
+        self._prev_ok = False
+
         # history of the iterates, functionals, and the residuals
         self.history = defaultdict(list)
         self.history["x"].append(self.x.copy())
@@ -156,6 +160,28 @@ class QNC():
 
         dx, dy = self._newton_step()
         return self.x + dx, self.y + dy
+
+    def _glob(self):
+
+        # if self._prediction is not None:
+        #     X0, Y0, dx0, dy0 = self._prediction
+        #     tiny = np.finfo(float).eps
+        #     rho = max(np.linalg.norm(X - X0) / max(np.linalg.norm(dx0), tiny * (1 + np.linalg.norm(X0))),
+        #               np.linalg.norm(Y - Y0) / max(np.linalg.norm(dy0), tiny * (1 + np.linalg.norm(Y0))))
+
+        dx, dy = self._newton_step()
+
+        first_order_y = self._update_y(self.y, self.mu, self.phi)
+
+        X, Y = self.x + dx, self.y + dy
+        ok = False
+        if self._prev is not None:
+            X0, Y0, dx0, dy0 = self._prev
+            rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
+                    np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
+            ok = rho <= 0.5
+        newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
+        return (X, Y) if newton else (self.x, first_order_y)
 
     def _newton_step(self):
 
@@ -314,7 +340,9 @@ class QNC():
             dx, dy = self._newton_step()
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
-            x_new, y_new = self._trust_region(dx, dy, first_order_y)
+            # x_new, y_new = self._trust_region(dx, dy, first_order_y)
+
+            x_new, y_new = self._glob()
 
             # primal-dual update
             self.x = x_new
