@@ -96,26 +96,6 @@ class QNC():
     #     lam, V = np.linalg.eigh(0.5 * (A + A.T)) # symmetrize first just in case
     #     return (V * np.maximum(np.abs(lam), eps)) @ V.T
 
-    def _globalize(self, dx, dy, first_order_y):
-
-        # Test: the Newton step is taken and judged by the subsequent block coordinate descent loop
-        # If optimality did not decrease, the step is reverted
-        # x returns to the point before the step and
-        # y takes the first-order multiplier update there
-
-        theta = max(self.history["feasibility"][-1] / self.feas_tol, 
-                    self.history["optimality"][-1] / self.opt_tol)
-
-        if self._trial is not None:
-            x0, y0, theta0 = self._trial
-            self._trial = None
-            if not theta < theta0: # no decrease (or nan): undo the last Newton step
-                self._log(f"newton step rejected")
-                return x0, y0
-
-        self._trial = (self.x.copy(), first_order_y, theta)
-        return self.x + dx, self.y + dy
-
     def _trust_region(self, dx, dy, first_order_y):
 
         # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
@@ -163,30 +143,27 @@ class QNC():
 
     def _glob(self):
 
-        # if self._prediction is not None:
-        #     X0, Y0, dx0, dy0 = self._prediction
-        #     tiny = np.finfo(float).eps
-        #     rho = max(np.linalg.norm(X - X0) / max(np.linalg.norm(dx0), tiny * (1 + np.linalg.norm(X0))),
-        #               np.linalg.norm(Y - Y0) / max(np.linalg.norm(dy0), tiny * (1 + np.linalg.norm(Y0))))
-
         dx, dy = self._newton_step()
 
         first_order_y = self._update_y(self.y, self.mu, self.phi)
 
         X, Y = self.x + dx, self.y + dy
         ok = False
-        if self._prev is not None:
-            X0, Y0, dx0, dy0 = self._prev
 
-            tiny = np.finfo(float).eps
+        if self._prev is not None:
+            X0, Y0, dx0, dy0 = self._prev # where the last prediction was made
+
+            rel = lambda a, b: np.linalg.norm(a) / max(np.linalg.norm(b), np.finfo(float).eps)
 
             # rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
             #         np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
 
-            rho = max(np.linalg.norm(X - X0) / max(np.linalg.norm(dx0), tiny * (1 + np.linalg.norm(X0))),
-                      np.linalg.norm(Y - Y0) / max(np.linalg.norm(dy0), tiny * (1 + np.linalg.norm(Y0))))
+            rho = max(rel(X - X0, dx0), rel(Y - Y0, dy0))    # did the predicted solution stay put?
 
-            ok = rho <= 0.5
+            moved = max(rel(self.x - X0, dx0), rel(self.y - Y0, dy0))  # did we move enough to test that?
+
+            ok = rho <= 0.5 and moved >= 1e-3
+
         newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
         return (X, Y) if newton else (self.x, first_order_y)
 
