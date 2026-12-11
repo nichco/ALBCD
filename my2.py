@@ -125,21 +125,21 @@ class QNC():
         
         return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
 
-    def _globalize_2_phase(self):
+    # def _globalize_2_phase(self):
 
-        # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
-        #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
-        #   theta <= switch: full primal-dual Newton step
-        # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
+    #     # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
+    #     #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
+    #     #   theta <= switch: full primal-dual Newton step
+    #     # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
 
-        theta = max(self.history["feasibility"][-1] / self.feas_tol,
-                    self.history["optimality"][-1] / self.opt_tol)
+    #     theta = max(self.history["feasibility"][-1] / self.feas_tol,
+    #                 self.history["optimality"][-1] / self.opt_tol)
 
-        if theta > self.switch:
-            return self.x, self._update_y(self.y, self.mu, self.phi)
+    #     if theta > self.switch:
+    #         return self.x, self._update_y(self.y, self.mu, self.phi)
 
-        dx, dy = self._newton_step()
-        return self.x + dx, self.y + dy
+    #     dx, dy = self._newton_step()
+    #     return self.x + dx, self.y + dy
 
     def _glob(self):
 
