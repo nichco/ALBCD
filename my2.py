@@ -177,8 +177,15 @@ class QNC():
         ok = False
         if self._prev is not None:
             X0, Y0, dx0, dy0 = self._prev
-            rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
-                    np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
+
+            tiny = np.finfo(float).eps
+
+            # rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
+            #         np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
+
+            rho = max(np.linalg.norm(X - X0) / max(np.linalg.norm(dx0), tiny * (1 + np.linalg.norm(X0))),
+                      np.linalg.norm(Y - Y0) / max(np.linalg.norm(dy0), tiny * (1 + np.linalg.norm(Y0))))
+
             ok = rho <= 0.5
         newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
         return (X, Y) if newton else (self.x, first_order_y)
@@ -218,6 +225,9 @@ class QNC():
         self.history["sr1_reduced_error"].append(rel(Z.T @ B @ Z, Z.T @ H @ Z))
         self._log(f"SR1 vs FD Hessian: relative error {self.history['sr1_error'][-1]:.2e}, "
                   f"on the null space {self.history['sr1_reduced_error'][-1]:.2e}")
+
+        # SR1 approximation doesn't work well yet
+        # H = B
 
         nx, n_phi, n_g, n_h = self.x.size, len(phi), len(gi), len(hi)
         O = np.zeros
