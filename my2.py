@@ -2,8 +2,8 @@ import time
 from typing import Callable, Optional, Sequence
 import numpy as np
 from collections import defaultdict
-from scipy.linalg import block_diag
-from scipy.optimize import SR1
+from scipy.linalg import block_diag, null_space
+from scipy.optimize import approx_fprime, SR1
 
 class QNC():
 
@@ -23,11 +23,9 @@ class QNC():
                  max_y: float = 1e6,
                  kappa: float = 10.0,
                  verbose: bool = True,
-                #  hessian: Optional[Callable] = None,
                  ):
 
         self.subproblems = subproblems
-        # self.hessian = hessian
         self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
         self.data = {} if data0 is None else dict(data0) # other quantities shared between subproblems; never holds x, y, mu or phi
         self.tf = None
@@ -52,22 +50,14 @@ class QNC():
         self.jac_gi_blocks = [None] * len(subproblems) # d gi / d (block i variables); (0, n_i) if none
         self.hi_blocks = [None] * len(subproblems) # local equality constraints hi = 0 of each block; zero-length if none
         self.jac_hi_blocks = [None] * len(subproblems) # d hi / d (block i variables); (0, n_i) if none
-        # each block's own multipliers of its local inequalities (z >= 0) and equalities (w),
-        # from its latest solve, in the order of its gi / hi outputs
-        self.z_blocks = [None] * len(subproblems)
-        self.w_blocks = [None] * len(subproblems)
-        # multipliers of all local inequalities (z) and local equalities (w) in block order:
-        # the blocks' multipliers, then corrected by an accepted Newton step
-        self.z = None
-        self.w = None
 
-        # Hessian approximation setup
-        self.sr1_blocks = [SR1() for _ in subproblems] # per-subproblem SR1 of the Lagrangian Hessian
-        for sr1, sp in zip(self.sr1_blocks, subproblems):
-            sr1.initialize(len(self.x[sp.idx]), "hess") # sp.idx: the slice of x the subproblem owns
+        # one SR1 approximation B (n, n) of the full augmented-Lagrangian Hessian, updated once per sweep;
+        # maintained but not used yet (the Newton step uses the finite-difference Hessian)
+        self.sr1 = SR1()
+        self.sr1.initialize(self.x.size, "hess")
 
         # globalization setup
-        self._trial = None # (x, first-order y, z, w, theta) before the last Newton step, judged after the next sweep
+        self._trial = None # the state before the last Newton step, judged after the next sweep
         self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
         self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
         self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
@@ -102,7 +92,7 @@ class QNC():
     #     lam, V = np.linalg.eigh(0.5 * (A + A.T)) # symmetrize first just in case
     #     return (V * np.maximum(np.abs(lam), eps)) @ V.T
 
-    def _globalize(self, dx, dy, dz, dw, first_order_y):
+    def _globalize(self, dx, dy, first_order_y):
 
         # Test: the Newton step is taken and judged by the subsequent block coordinate descent loop
         # If optimality did not decrease, the step is reverted
@@ -113,16 +103,16 @@ class QNC():
                     self.history["optimality"][-1] / self.opt_tol)
 
         if self._trial is not None:
-            x0, y0, z0, w0, theta0 = self._trial
+            x0, y0, theta0 = self._trial
             self._trial = None
             if not theta < theta0: # no decrease (or nan): undo the last Newton step
                 self._log(f"newton step rejected")
-                return x0, y0, z0, w0
+                return x0, y0
 
-        self._trial = (self.x.copy(), first_order_y, self.z, self.w, theta)
-        return self.x + dx, self.y + dy, self.z + dz, self.w + dw
+        self._trial = (self.x.copy(), first_order_y, theta)
+        return self.x + dx, self.y + dy
 
-    def _trust_region(self, dx, dy, dz, dw, first_order_y):
+    def _trust_region(self, dx, dy, first_order_y):
 
         # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
         #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
@@ -143,13 +133,13 @@ class QNC():
             self.alpha_tr = np.clip(self.alpha_tr * (2 if (rho <= 0.5 and theta < theta0) else 1 / 4), 1 / 16, 1.0)
             if not theta < theta0: # no decrease (or nan): undo the last step
                 self._log(f"step rejected, alpha {self.alpha_tr:.3g}")
-                return x0, y0, self.z, self.w
+                return x0, y0
 
         a = self.alpha_tr
         self._log(f"step fraction alpha {a:.3g}")
         self._trial = (self.x.copy(), first_order_y, theta, target, step)
         
-        return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy), self.z + a * dz, self.w + a * dw
+        return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
 
     def _globalize_2_phase(self):
 
@@ -162,68 +152,10 @@ class QNC():
                     self.history["optimality"][-1] / self.opt_tol)
 
         if theta > self.switch:
-            return self.x, self._update_y(self.y, self.mu, self.phi), self.z, self.w
+            return self.x, self._update_y(self.y, self.mu, self.phi)
 
-        dx, dy, dz, dw = self._newton_step()
-        return self.x + dx, self.y + dy, self.z + dz, self.w + dw
-
-    # def _newton_step(self):
-
-    #     # Primal-dual Newton step on the KKT conditions of the full problem, assembled from the blocks' latest outputs
-    #     # Squared slacks on the local inequalities so active-set tracking isn't required:
-    #     # every gi <= 0 is written as the equality gi + t^2 = 0 with a free slack t
-
-    #     # local constraints of all blocks; their Jacobians are block-diagonal since each is local
-    #     gi = np.concatenate(self.gi_blocks) # (n_g,), every local inequality gi <= 0, can be (0,)
-    #     jac_gi = block_diag(*self.jac_gi_blocks) # (n_g, n)
-    #     hi = np.concatenate(self.hi_blocks) # (n_h,), every local equality hi = 0, can be (0,)
-    #     jac_hi = block_diag(*self.jac_hi_blocks) # (n_h, n)
-    #     jac_phi = np.hstack(self.jac_phi_blocks) # (n_phi, n)
-    #     phi = self.phi # (n_phi,)
-
-    #     # local constraint multipliers from the blocks' latest solves
-    #     self.z = np.concatenate(self.z_blocks) # (n_g,)
-    #     self.w = np.concatenate(self.w_blocks) # (n_h,)
-
-    #     # augmented-Lagrangian gradient
-    #     grad = np.concatenate([sp.gradient(self.x, self.y, self.mu, self.data) for sp in self.subproblems]) # (n,)
-
-    #     # augmented-Lagrangian Hessian
-    #     # exact:
-    #     # H = np.asarray(self.hessian(self.x, self.y, self.z, self.w, self.mu), dtype=float) # (n, n)
-    #     # approximate: each subproblem's SR1 approximation of f + (y + mu phi)^T phi + z^T gi + w^T hi on its own
-    #     # block, plus the penalty's exact Gauss-Newton term J^T diag(mu) J (couples the blocks)
-    #     H = np.zeros((self.x.size, self.x.size)) # (n, n)
-    #     for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
-    #         H[sp.idx, sp.idx] = sr1.get_matrix()
-    #     H += jac_phi.T @ (self.mu[:, None] * jac_phi)
-
-    #     x, z, w = self.x, self.z, self.w
-    #     nx, n_phi, n_g, n_h = x.size, len(phi), len(gi), len(hi)
-
-    #     t = np.sqrt(np.maximum(-gi, 0.0)) # slack of each local inequality
-    #     z_t = np.maximum(z, 1e-10) # floor
-
-    #     # unknowns, in order: dx, dt, dy, dz, dw
-    #     O = np.zeros
-    #     A = np.block([[H,              O((nx, n_g)),     jac_phi.T,         jac_gi.T,          jac_hi.T],
-    #                   [O((n_g, nx)),   np.diag(2 * z_t), O((n_g, n_phi)),   np.diag(2 * t),    O((n_g, n_h))],
-    #                   [jac_phi,        O((n_phi, n_g)),  O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
-    #                   [jac_gi,         np.diag(2 * t),   O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
-    #                   [jac_hi,         O((n_h, n_g)),    O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]])
-
-    #     F = np.concatenate([grad, 2 * z * t, phi, gi + t**2, hi])
-
-    #     ans = np.linalg.solve(A, -F)
-
-    #     i = np.cumsum([nx, n_g, n_phi, n_g])
-    #     dx = ans[:i[0]]
-    #     # dt = ans[i[0]:i[1]] # slack step; not needed, t is recomputed from x
-    #     dy = ans[i[1]:i[2]] # delta y newton multiplier update
-    #     dz = ans[i[2]:i[3]] # delta z local inequality multiplier update
-    #     dw = ans[i[3]:] # delta w local equality multiplier update
-
-    #     return dx, dy, dz, dw
+        dx, dy = self._newton_step()
+        return self.x + dx, self.y + dy
 
     def _newton_step(self):
 
@@ -234,10 +166,6 @@ class QNC():
         jac_hi = block_diag(*self.jac_hi_blocks)
         jac_phi = np.hstack(self.jac_phi_blocks)
         phi = self.phi
-
-        # local constraint multipliers
-        self.z = np.concatenate(self.z_blocks)
-        self.w = np.concatenate(self.w_blocks)
 
         # retain only active inequalities
         active = gi >= -1e-8
@@ -250,11 +178,20 @@ class QNC():
             for sp in self.subproblems
         ])
 
-        # augmented-Lagrangian Hessian
-        H = np.zeros((self.x.size, self.x.size))
-        for sp, sr1 in zip(self.subproblems, self.sr1_blocks):
-            H[sp.idx, sp.idx] = sr1.get_matrix()
-        H += jac_phi.T @ (self.mu[:, None] * jac_phi)
+        # augmented-Lagrangian Hessian: forward differences of the full gradient at the current x, y, mu, z, w,
+        # one column per variable (n gradient evaluations), symmetrized
+        H = approx_fprime(self.x, self._aug_lag_grad)
+        H = 0.5 * (H + H.T)
+
+        # diagnostic: the SR1 matrix B against the FD Hessian, relative errors in full and on the null space Z
+        # of the constraint Jacobians (the part of H that shapes dx)
+        B = self.sr1.get_matrix()
+        Z = null_space(np.vstack([jac_phi, jac_gi, jac_hi]))
+        rel = lambda M, N: np.linalg.norm(M - N) / np.linalg.norm(N) if N.size else np.nan
+        self.history["sr1_error"].append(rel(B, H))
+        self.history["sr1_reduced_error"].append(rel(Z.T @ B @ Z, Z.T @ H @ Z))
+        self._log(f"SR1 vs FD Hessian: relative error {self.history['sr1_error'][-1]:.2e}, "
+                  f"on the null space {self.history['sr1_reduced_error'][-1]:.2e}")
 
         nx, n_phi, n_g, n_h = self.x.size, len(phi), len(gi), len(hi)
         O = np.zeros
@@ -273,23 +210,29 @@ class QNC():
         i = np.cumsum([nx, n_phi, n_g])
         dx = ans[:i[0]]
         dy = ans[i[0]:i[1]]
-        dz_active = ans[i[1]:i[2]]
-        dw = ans[i[2]:]
 
-        # restore the original multiplier vector shape
-        dz = np.zeros_like(self.z)
-        dz[active] = dz_active
+        return dx, dy
 
-        return dx, dy, dz, dw
+    def _aug_lag_grad(self, x):
+
+        # full gradient of the augmented Lagrangian merit function; each block's callback adds its local
+        # constraint terms with its own multipliers from its latest solve
+
+        grad = np.zeros_like(x)
+        for sp in self.subproblems:
+            grad[sp.idx] = sp.aug_lag_grad(x, self.y, self.mu, self.data)
+
+        return grad
 
     def _block_coordinate_descent(self, opt_tol):
 
         for i in range(self.max_inner_iter):
 
+            x_old = self.x.copy() # start of the sweep, for the SR1 pair
+
             for j, subproblem in enumerate(self.subproblems):
 
                 outputs = {}
-                x_before = self.x.copy() # for the SR1 pair across this solve
                 subproblem.solve(self.x, self.y, self.mu, self.data, outputs)
                 self.x = outputs.pop("x")
                 # phi at the new x; none when unconstrained. A missing or wrong-sized phi fails the reshape
@@ -302,21 +245,17 @@ class QNC():
                 self.hi_blocks[j] = np.atleast_1d(outputs.pop("hi"))
                 self.jac_hi_blocks[j] = np.atleast_2d(outputs.pop("jac_hi"))
 
-                # the block's own local multipliers, one per gi (z) and per hi (w)
-                self.z_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("z"), dtype=float))
-                self.w_blocks[j] = np.atleast_1d(np.asarray(outputs.pop("w"), dtype=float))
-
-                # SR1 secant pair across this solve (the other blocks stay fixed during it): the block's augmented-Lagrangian
-                # gradient before and after, at the solve's final multipliers. Evaluated at y + mu phi and mu = 0, it leaves
-                # out the penalty's curvature J^T diag(mu) J, which the Newton step adds exactly
-                args = (self.y + self.mu * self.phi, np.zeros_like(self.mu), self.z_blocks[j], self.w_blocks[j], self.data)
-                g_before = subproblem.aug_lag_grad(x_before, *args)
-                g_after = subproblem.aug_lag_grad(self.x, *args)
-                self.sr1_blocks[j].update(self.x[subproblem.idx] - x_before[subproblem.idx], g_after - g_before)
-
                 self.data.update(outputs)  # any other output is shared through data
 
                 self.history["x"].append(self.x.copy())
+
+            # one SR1 update per sweep from the secant pair across the whole sweep; both gradients are taken
+            # at the same y, mu, z, w and data, so q measures curvature in x only
+            s = self.x - x_old
+
+            if np.linalg.norm(s) > 1e-8 * max(1.0, np.linalg.norm(x_old)): # skip a negligible displacement
+                q = self._aug_lag_grad(self.x) - self._aug_lag_grad(x_old)
+                self.sr1.update(s, q) # SciPy skips the update if |s^T (q - B s)| <= 1e-8 |s| |q - B s|
 
             optimality = max(np.linalg.norm(sp.gradient(self.x, self.y, self.mu, self.data), ord=np.inf)
                                 for sp in self.subproblems)
@@ -372,17 +311,14 @@ class QNC():
             first_order_y = self._update_y(self.y, self.mu, self.phi)
 
             # primal-dual Newton step, assembled from the blocks' latest outputs
-            dx, dy, dz, dw = self._newton_step()
+            dx, dy = self._newton_step()
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
-            # x_new, y_new, z_new, w_new = self._globalize(dx, dy, dz, dw, first_order_y)
-            x_new, y_new, z_new, w_new = self._trust_region(dx, dy, dz, dw, first_order_y)
+            x_new, y_new = self._trust_region(dx, dy, first_order_y)
 
             # primal-dual update
             self.x = x_new
             self.y = y_new
-            self.z = z_new # kept for the Hessian and the slack rows of the next step (unchanged on rejection)
-            self.w = w_new # kept for the Hessian of the next step (unchanged on rejection)
 
             self.history["x"].append(self.x.copy())
 
@@ -480,8 +416,7 @@ if __name__ == "__main__":
             # local multipliers, one per gi / hi. OpenSQP writes a lower bound as v - xl >= 0 with
             # Lagrangian f - pi^T c, so pi is z for gi = xl - v <= 0 directly; its pi lists the
             # (finite) lower then upper bounds, the same order as gi (no general constraints here)
-            outputs["z"] = np.asarray(optimizer.results['pi'], dtype=float)[:outputs["gi"].size]
-            outputs["w"] = np.zeros(0)
+            self.z = np.asarray(optimizer.results['pi'], dtype=float)[:outputs["gi"].size]
 
         def phi(self, v, other):
             x1, s = v[0], v[1]
@@ -510,18 +445,18 @@ if __name__ == "__main__":
             grad = v - proj
             return grad
 
-        def aug_lag_grad(self, x, y, mu, z, w, data) -> np.ndarray:
+        def aug_lag_grad(self, x, y, mu, data) -> np.ndarray:
 
             # raw (unprojected) gradient w.r.t. this block's variables (x1, s) of its Lagrangian
-            #     objective(v; y, mu) + z^T gi(v) + w^T hi(v)
-            # at the given local multipliers. gi = [0 - s] (the bound s >= 0, in solve's order), no hi
+            #     objective(v; y, mu) + z^T gi(v)
+            # at the local multipliers z of the latest solve. gi = [0 - s] (the bound s >= 0, in solve's order), no hi
 
             v = jnp.asarray(x[:2])
             other = jnp.asarray(x[2:])
             grad_f = np.asarray(jax.grad(self.objective)(v, other, y, mu))
             jac_gi = np.array([[0.0, -1.0]])
 
-            return grad_f + jac_gi.T @ np.asarray(z, dtype=float)
+            return grad_f + jac_gi.T @ self.z
 
 
     class Subproblem2():
@@ -570,8 +505,6 @@ if __name__ == "__main__":
             outputs["jac_gi"] = np.zeros((0, v_new.size))
             outputs["hi"] = np.zeros(0)
             outputs["jac_hi"] = np.zeros((0, v_new.size))
-            outputs["z"] = np.zeros(0)
-            outputs["w"] = np.zeros(0)
 
         def phi(self, v, other):
             x2 = v[0]
@@ -600,45 +533,15 @@ if __name__ == "__main__":
             grad = v - proj
             return grad
 
-        def aug_lag_grad(self, x, y, mu, z, w, data) -> np.ndarray:
+        def aug_lag_grad(self, x, y, mu, data) -> np.ndarray:
 
             # raw (unprojected) gradient w.r.t. this block's variable (x2) of its Lagrangian
-            # objective(v; y, mu) + z^T gi(v) + w^T hi(v); this block has no local constraints
+            # objective(v; y, mu); this block has no local constraints
 
             v = jnp.asarray(x[2:])
             other = jnp.asarray(x[:2])
 
             return np.asarray(jax.grad(self.objective)(v, other, y, mu))
-
-    """
-    # problem-level functions of the full x = [x1, s, x2] (block order)
-    def f_fn(x):
-        x1, x2 = x[0], x[2]
-        return x1**2 + x2**2 - 1.5 * x1 * x2
-
-    def phi_fn(x):
-        x1, s, x2 = x[0], x[1], x[2]
-        return jnp.atleast_1d(-1 * (x1**2 + x2**2) + 0.5**2 + s)
-
-    def gi_fn(x):
-        # every local inequality gi <= 0, in the order the subproblems output them:
-        # Subproblem1's finite bounds (lower then upper: just 0 - s <= 0), then Subproblem2's (none)
-        s = x[1]
-        return jnp.atleast_1d(0.0 - s)
-
-    def hi_fn(x):
-        # every local equality hi = 0, in the order the subproblems output them (none here)
-        return jnp.zeros(0)
-
-    def augmented_lagrangian(x, y, z, w, mu):
-
-        phi = phi_fn(x)
-
-        return (f_fn(x) + jnp.sum(y * phi) + 0.5 * jnp.sum(mu * phi**2) + jnp.sum(z * gi_fn(x)) + jnp.sum(w * hi_fn(x)))
-
-    # exact Hessian of the (augmented) Lagrangian w.r.t. x (argument 0)
-    hessian = jax.jit(jax.hessian(augmented_lagrangian, argnums=0))
-    """
 
     v_init = np.array([-0.5, 0.0, 1.0])
 
@@ -654,7 +557,6 @@ if __name__ == "__main__":
                 max_y=1e6,
                 max_outer_iter=100,
                 max_inner_iter=100,
-                # hessian=hessian
                 )
 
     opt.solve()

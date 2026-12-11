@@ -1,10 +1,13 @@
 import contextlib
 import io
+import os
 import numpy as np
 import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 import modopt as mo
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation, PillowWriter
 from my2 import QNC
 import warnings
 warnings.filterwarnings("ignore")
@@ -112,10 +115,10 @@ class Arc:
         outputs["jac_gi"] = self.jac_gi                       # (n_gi, nv)
         outputs["hi"] = hi                                    # psi = 0
         outputs["jac_hi"] = np.asarray(self.jac_psi(v))      # (n_hi, nv)
-        # multipliers of the Lagrangian f + z^T gi + w^T hi. OpenSQP's Lagrangian is f - pi^T c with
-        # c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
-        outputs["z"] = pi[hi.size:]
-        outputs["w"] = -pi[:hi.size]
+        # local multipliers of the Lagrangian f + z^T gi + w^T hi, kept for aug_lag_grad. OpenSQP's Lagrangian
+        # is f - pi^T c with c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
+        self.z = pi[hi.size:]
+        self.w = -pi[:hi.size]
 
     def gradient(self, x, y, mu, data):
         """Lagrangian gradient (least-squares local multipliers) projected onto the bounds."""
@@ -125,11 +128,11 @@ class Arc:
         lam = np.linalg.lstsq(J.T, g, rcond=None)[0]
         return v - np.clip(v - (g - J.T @ lam), xl, xu)
 
-    def aug_lag_grad(self, x, y, mu, z, w, data):
+    def aug_lag_grad(self, x, y, mu, data):
         """Raw (unprojected) gradient of this arc's Lagrangian m dt_i + y^T phi + mu/2 |phi|^2 + z^T gi + w^T psi
-        w.r.t. its variables, at the given local multipliers z (bounds) and w (psi)."""
+        w.r.t. its variables, at the local multipliers z (bounds) and w (psi) of its latest solve."""
         v = x[self.idx]
-        return np.asarray(self.grad(v, x, y, mu)) + self.jac_gi.T @ z + np.asarray(self.jac_psi(v)).T @ w
+        return np.asarray(self.grad(v, x, y, mu)) + self.jac_gi.T @ self.z + np.asarray(self.jac_psi(v)).T @ self.w
 
 
 # initial guess: thrust angle swept linearly from 70 to -50 deg over tf = 0.6, states marched
@@ -162,3 +165,68 @@ v = opt.x.reshape(N, nv)
 print(f"tf = {s * v[0, 4]:.6f}, dt per arc = {v[:, 4]}")  # monolithic (SLSQP) optimum: tf = 0.510580
 print(f"max |phi| = {np.max(np.abs(opt.phi)):.2e}, "
       f"max |psi| = {max(np.max(np.abs(np.asarray(psi(jnp.asarray(v[i]), i)))) for i in range(N)):.2e}")
+
+
+# monolithic reference (the gray trajectory in the gif): the same variables and constraints solved with SLSQP
+def monolithic_con(x):
+    return jnp.concatenate([psi(x[i * nv:(i + 1) * nv], i) for i in range(N)] + [phi(x)])
+
+
+nc = int(monolithic_con(jnp.asarray(x0)).size)
+reference = mo.JaxProblem(x0=x0, jax_obj=lambda x: m * jnp.sum(x.reshape(N, nv)[:, 4]),
+                          jax_con=monolithic_con, cl=np.zeros(nc), cu=np.zeros(nc),
+                          xl=np.tile(xl, N), xu=np.tile(xu, N))
+reference_opt = mo.SLSQP(reference, solver_options={"maxiter": 1000, "ftol": 1e-12}, turn_off_outputs=True)
+reference_opt.solve()
+x_star = np.asarray(reference_opt.results["x"])
+print(f"monolithic tf = {s * x_star[4]:.6f}")
+
+# dimensional conversions, for plotting only
+R_nm = 120.0 / (yf - 1.0)  # lunar radius implied by the normalization, nm
+
+
+def plot_trajectory(ax, x, labels=True, **kwargs):
+    """Altitude vs. downrange and thrust angle vs. normalized time along each arc of x."""
+    v = x.reshape(N, nv)
+    tf = m * np.sum(v[:, 4])
+    t_start = 0.0
+    for i in range(N):
+        X = np.asarray(states(jnp.asarray(v[i])))
+        beta = unpack(v[i])[3]
+        t = t_start + v[i, 4] * np.arange(m + 1)
+        t_start = t[-1]
+        ax[0].plot(X[:, 0] * R_nm, (X[:, 1] - 1) * R_nm, "o-", ms=4, label=f"Arc {i}" if labels else None, **kwargs)
+        ax[1].plot(0.5 * (t[:-1] + t[1:]) / tf, np.rad2deg(beta), "o-", ms=4, **kwargs)
+    ax[0].axhline(120, color="k", ls="--", lw=1)
+    ax[0].set_xlabel("Downrange (nm)")
+    ax[0].set_ylabel("Altitude (nm)")
+    ax[0].legend(loc="lower right")
+    ax[1].set_xlabel("time / $t_f$")
+    ax[1].set_ylabel(r"Thrust angle $\beta$ (deg)")
+
+
+# convergence gif: the trajectory at each recorded iterate (subproblem solves and Newton steps,
+# at most 200 frames) over the monolithic solution in gray
+iterates = np.array(opt.history["x"])
+phi_jit = jax.jit(phi)
+fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
+
+
+def draw(k):
+    for a_ in ax:
+        a_.clear()
+    plot_trajectory(ax, x_star, labels=False, color="0.8", lw=4)
+    plot_trajectory(ax, iterates[k])
+    ax[0].set(xlim=(-10, 250), ylim=(-10, 150))
+    ax[1].set(xlim=(0, 1), ylim=(-90, 90))
+    fig.suptitle(f"Iterate {k} of {len(iterates) - 1}, "
+                 f"max|phi| = {np.max(np.abs(np.asarray(phi_jit(jnp.asarray(iterates[k]))))):.1e}")
+    fig.tight_layout()
+
+
+frames = np.unique(np.linspace(0, len(iterates) - 1, 200).astype(int))
+gif = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lunar_ascent_qnc.gif")
+FuncAnimation(fig, draw, frames=frames).save(gif, writer=PillowWriter(fps=15))
+print(f"saved {gif}")
+
+plt.show()
