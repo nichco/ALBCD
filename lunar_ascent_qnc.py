@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import modopt as mo
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
-from my2 import QNC
+from my2AI import QNC
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -154,7 +154,7 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           rho=1.5,
           tau=0.5,
           feas_tol=1e-6,
-          opt_tol=3e-4,
+          opt_tol=1e-6,
           max_outer_iter=200,
           max_inner_iter=100,
         #   hessian=hessian
