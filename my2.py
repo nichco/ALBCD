@@ -23,7 +23,7 @@ class QNC():
                  max_y: float = 1e6,
                  kappa: float = 10.0,
                  verbose: bool = True,
-                 ):
+                 num_hess_probes: int = 6):
 
         self.subproblems = subproblems
         self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
@@ -57,11 +57,13 @@ class QNC():
         self.sr1.initialize(self.x.size, "hess")
 
         # globalization setup
-        self._trial = None # the state before the last Newton step, judged after the next sweep
-        self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
-        self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
-        self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
-        self.switch = 1e3 # _globalize_2_phase: Newton once feas <= switch * feas_tol and opt <= switch * opt_tol
+        # self._trial = None # the state before the last Newton step, judged after the next sweep
+        # self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
+        # self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
+        # self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
+        # self.switch = 1e3 # _globalize_2_phase: Newton once feas <= switch * feas_tol and opt <= switch * opt_tol
+        
+        self.num_hess_probes = num_hess_probes
 
         # history of the iterates, functionals, and the residuals
         self.history = defaultdict(list)
