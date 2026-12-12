@@ -65,6 +65,10 @@ class QNC():
         
         self.num_hess_probes = num_hess_probes
 
+        # new glob setup
+        self._prev = None
+        self._prev_ok = False
+
         # history of the iterates, functionals, and the residuals
         self.history = defaultdict(list)
         self.history["x"].append(self.x.copy())
@@ -93,26 +97,6 @@ class QNC():
     # def _pd_ify(self, A, eps=1e-8):
     #     lam, V = np.linalg.eigh(0.5 * (A + A.T)) # symmetrize first just in case
     #     return (V * np.maximum(np.abs(lam), eps)) @ V.T
-
-    def _globalize(self, dx, dy, first_order_y):
-
-        # Test: the Newton step is taken and judged by the subsequent block coordinate descent loop
-        # If optimality did not decrease, the step is reverted
-        # x returns to the point before the step and
-        # y takes the first-order multiplier update there
-
-        theta = max(self.history["feasibility"][-1] / self.feas_tol, 
-                    self.history["optimality"][-1] / self.opt_tol)
-
-        if self._trial is not None:
-            x0, y0, theta0 = self._trial
-            self._trial = None
-            if not theta < theta0: # no decrease (or nan): undo the last Newton step
-                self._log(f"newton step rejected")
-                return x0, y0
-
-        self._trial = (self.x.copy(), first_order_y, theta)
-        return self.x + dx, self.y + dy
 
     def _trust_region(self, dx, dy, first_order_y):
 
@@ -143,21 +127,47 @@ class QNC():
         
         return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
 
-    def _globalize_2_phase(self):
+    # def _globalize_2_phase(self):
 
-        # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
-        #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
-        #   theta <= switch: full primal-dual Newton step
-        # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
+    #     # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
+    #     #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
+    #     #   theta <= switch: full primal-dual Newton step
+    #     # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
 
-        theta = max(self.history["feasibility"][-1] / self.feas_tol,
-                    self.history["optimality"][-1] / self.opt_tol)
+    #     theta = max(self.history["feasibility"][-1] / self.feas_tol,
+    #                 self.history["optimality"][-1] / self.opt_tol)
 
-        if theta > self.switch:
-            return self.x, self._update_y(self.y, self.mu, self.phi)
+    #     if theta > self.switch:
+    #         return self.x, self._update_y(self.y, self.mu, self.phi)
+
+    #     dx, dy = self._newton_step()
+    #     return self.x + dx, self.y + dy
+
+    def _glob(self):
 
         dx, dy = self._newton_step()
-        return self.x + dx, self.y + dy
+
+        first_order_y = self._update_y(self.y, self.mu, self.phi)
+
+        X, Y = self.x + dx, self.y + dy
+        ok = False
+
+        if self._prev is not None:
+            X0, Y0, dx0, dy0 = self._prev # where the last prediction was made
+
+            rel = lambda a, b: np.linalg.norm(a) / max(np.linalg.norm(b), np.finfo(float).eps)
+
+            # rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
+            #         np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
+
+            rho = max(rel(X - X0, dx0), rel(Y - Y0, dy0))    # did the predicted solution stay put?
+
+            moved = max(rel(self.x - X0, dx0), rel(self.y - Y0, dy0))  # did we move enough to test that?
+
+            ok = rho <= 0.5 and moved >= 1e-3
+
+        newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
+        return (X, Y) if newton else (self.x, first_order_y)
 
     def _newton_step(self):
 
@@ -194,6 +204,9 @@ class QNC():
         self.history["sr1_reduced_error"].append(rel(Z.T @ B @ Z, Z.T @ H @ Z))
         self._log(f"SR1 vs FD Hessian: relative error {self.history['sr1_error'][-1]:.2e}, "
                   f"on the null space {self.history['sr1_reduced_error'][-1]:.2e}")
+
+        # SR1 approximation doesn't work well yet
+        # H = B
 
         nx, n_phi, n_g, n_h = self.x.size, len(phi), len(gi), len(hi)
         O = np.zeros
@@ -316,7 +329,9 @@ class QNC():
             dx, dy = self._newton_step()
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
-            x_new, y_new = self._trust_region(dx, dy, first_order_y)
+            # x_new, y_new = self._trust_region(dx, dy, first_order_y)
+
+            x_new, y_new = self._glob()
 
             # primal-dual update
             self.x = x_new
