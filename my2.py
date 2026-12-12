@@ -169,6 +169,11 @@ class QNC():
         newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
         return (X, Y) if newton else (self.x, first_order_y)
 
+    def _secant_update(self,):
+
+
+        return
+
     def _newton_step(self):
 
         # local constraints
@@ -225,6 +230,14 @@ class QNC():
         i = np.cumsum([nx, n_phi, n_g])
         dx = ans[:i[0]]
         dy = ans[i[0]:i[1]]
+
+
+        # for _ in range(self.num_probes):
+
+        #     dx = step[0]
+        #     t = np.sqrt(np.finfo(float).eps) * (1.0 + np.linalg.norm(self.x)) / max(np.linalg.norm(dx), 1e-300)
+        #     self._secant(dx, (self._grad(self.x + t * dx) - r) / t, J @ dx)
+        #     step = solve(self.B + gn)
 
         return dx, dy
 
