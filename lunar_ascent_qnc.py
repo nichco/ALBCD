@@ -8,7 +8,7 @@ import jax.numpy as jnp
 import modopt as mo
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
-from my2AI import QNC
+from my2 import QNC
 import warnings
 warnings.filterwarnings("ignore")
 
@@ -153,8 +153,8 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           max_mu=1e2,
           rho=1.5,
           tau=0.5,
-          feas_tol=1e-6,
-          opt_tol=1e-6,
+          feas_tol=1e-7,
+          opt_tol=1e-7,
           max_outer_iter=200,
           max_inner_iter=100,
         #   hessian=hessian
@@ -185,24 +185,17 @@ print(f"monolithic tf = {s * x_star[4]:.6f}")
 R_nm = 120.0 / (yf - 1.0)  # lunar radius implied by the normalization, nm
 
 
-def plot_trajectory(ax, x, labels=True, **kwargs):
-    """Altitude vs. downrange and thrust angle vs. normalized time along each arc of x."""
+def plot_trajectory(ax, x):
     v = x.reshape(N, nv)
-    tf = m * np.sum(v[:, 4])
-    t_start = 0.0
-    for i in range(N):
-        X = np.asarray(states(jnp.asarray(v[i])))
-        beta = unpack(v[i])[3]
-        t = t_start + v[i, 4] * np.arange(m + 1)
-        t_start = t[-1]
-        ax[0].plot(X[:, 0] * R_nm, (X[:, 1] - 1) * R_nm, "o-", ms=4, label=f"Arc {i}" if labels else None, **kwargs)
-        ax[1].plot(0.5 * (t[:-1] + t[1:]) / tf, np.rad2deg(beta), "o-", ms=4, **kwargs)
+    t = np.r_[0, np.cumsum(m * v[:, 4])]
+    for i, vi in enumerate(v):
+        X = np.asarray(states(jnp.asarray(vi)))
+        ax[0].plot(X[:, 0] * R_nm, (X[:, 1] - 1) * R_nm, "o-", ms=4, label=f"Arc {i}")
+        ax[1].plot((t[i] + vi[4] * (np.arange(m) + .5)) / t[-1], np.rad2deg(unpack(vi)[3]), "o-", ms=4)
     ax[0].axhline(120, color="k", ls="--", lw=1)
-    ax[0].set_xlabel("Downrange (nm)")
-    ax[0].set_ylabel("Altitude (nm)")
+    ax[0].set(xlabel="Downrange (nm)", ylabel="Altitude (nm)")
     ax[0].legend(loc="lower right")
-    ax[1].set_xlabel("time / $t_f$")
-    ax[1].set_ylabel(r"Thrust angle $\beta$ (deg)")
+    ax[1].set(xlabel="time / $t_f$", ylabel=r"Thrust angle $\beta$ (deg)")
 
 
 # convergence gif: the trajectory at each recorded iterate (subproblem solves and Newton steps,
@@ -213,10 +206,13 @@ fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
 
 
 def draw(k):
-    for a_ in ax:
-        a_.clear()
-    plot_trajectory(ax, x_star, labels=False, color="0.8", lw=4)
+    for a_ in ax: a_.clear()
+
+    ax[0].plot(*(np.concatenate([np.asarray(states(jnp.asarray(v)))[:, :2] for v in x_star.reshape(N, nv)]) * R_nm - [0, R_nm]).T, color="0.8", lw=4)
+    ax[1].plot((np.arange(s) + .5) / s, np.rad2deg(x_star.reshape(N, nv)[:, -m:].ravel()), color="0.8", lw=4)
+    
     plot_trajectory(ax, iterates[k])
+    
     ax[0].set(xlim=(-10, 250), ylim=(-10, 150))
     ax[1].set(xlim=(0, 1), ylim=(-90, 90))
     fig.suptitle(f"Iterate {k} of {len(iterates) - 1}, "
@@ -229,4 +225,8 @@ gif = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lunar_ascent_qnc
 FuncAnimation(fig, draw, frames=frames).save(gif, writer=PillowWriter(fps=15))
 print(f"saved {gif}")
 
+plt.figure()
+plt.semilogy(np.arange(1, len(opt.history["optimality"]) + 1), opt.history["optimality"])
+plt.xlabel("Cumulative BCD sweeps")
+plt.ylabel("Optimality")
 plt.show()

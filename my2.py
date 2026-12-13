@@ -57,19 +57,13 @@ class QNC():
         self.sr1.initialize(self.x.size, "hess")
 
         # globalization setup
-        # self._trial = None # the state before the last Newton step, judged after the next sweep
-        # self.alpha = 0.0 # trust fraction of _globalize_tr_revert: 0 is the first-order (ALBCD) update, 1 the full Newton step
-        # self._target = None # (x + dx, y + dy, |dx|, |dy|) of the last Newton step, for _globalize_tr_revert
-        # self.alpha_tr = 1 / 16 # trust fraction of _globalize_tr_simple, in [1/16, 1]
-        # self.switch = 1e3 # _globalize_2_phase: Newton once feas <= switch * feas_tol and opt <= switch * opt_tol
-        
         self.num_hess_probes = num_hess_probes
 
         # new glob setup
         self._prev = None
         self._prev_ok = False
 
-        # history of the iterates, functionals, and the residuals
+        # history dictionary
         self.history = defaultdict(list)
         self.history["x"].append(self.x.copy())
         # self.history["mu"].append(self.mu.copy())
@@ -94,60 +88,47 @@ class QNC():
 
         return y_new
 
-    # def _pd_ify(self, A, eps=1e-8):
-    #     lam, V = np.linalg.eigh(0.5 * (A + A.T)) # symmetrize first just in case
-    #     return (V * np.maximum(np.abs(lam), eps)) @ V.T
+    # def _trust_region(self, dx, dy, first_order_y):
 
-    def _trust_region(self, dx, dy, first_order_y):
-
-        # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
-        #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
-        # The last step is judged after the block coordinate descent that followed it:
-        #     good  <=>  theta decreased and the Newton target computed now agrees with the one predicted last time
-        #                (rho = |target shift| / |last Newton step| <= 1/2)
-        #     alpha <- clip(2 alpha if good else alpha / 4, 1/16, 1)
-        # and a step after which theta did not decrease is undone (x back, y = first-order update there)
-
-        theta = max(self.history["feasibility"][-1] / self.feas_tol,
-                    self.history["optimality"][-1] / self.opt_tol)
-        target, step = np.concatenate([self.x + dx, self.y + dy]), np.concatenate([dx, dy])
-
-        if self._trial is not None:
-            x0, y0, theta0, target0, step0 = self._trial
-            self._trial = None
-            rho = np.linalg.norm(target - target0) / np.linalg.norm(step0)
-            self.alpha_tr = np.clip(self.alpha_tr * (2 if (rho <= 0.5 and theta < theta0) else 1 / 4), 1 / 16, 1.0)
-            if not theta < theta0: # no decrease (or nan): undo the last step
-                self._log(f"step rejected, alpha {self.alpha_tr:.3g}")
-                return x0, y0
-
-        a = self.alpha_tr
-        self._log(f"step fraction alpha {a:.3g}")
-        self._trial = (self.x.copy(), first_order_y, theta, target, step)
-        
-        return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
-
-    # def _globalize_2_phase(self):
-
-    #     # Chosen at every outer iteration (no latch), from theta = max(feas / feas_tol, opt / opt_tol):
-    #     #   theta >  switch: first-order multiplier update (ALBCD), x unchanged; no Newton step is computed
-    #     #   theta <= switch: full primal-dual Newton step
-    #     # theta <= switch means feas <= switch * feas_tol and opt <= switch * opt_tol
+    #     # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
+    #     #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
+    #     # The last step is judged after the block coordinate descent that followed it:
+    #     #     good  <=>  theta decreased and the Newton target computed now agrees with the one predicted last time
+    #     #                (rho = |target shift| / |last Newton step| <= 1/2)
+    #     #     alpha <- clip(2 alpha if good else alpha / 4, 1/16, 1)
+    #     # and a step after which theta did not decrease is undone (x back, y = first-order update there)
 
     #     theta = max(self.history["feasibility"][-1] / self.feas_tol,
     #                 self.history["optimality"][-1] / self.opt_tol)
+    #     target, step = np.concatenate([self.x + dx, self.y + dy]), np.concatenate([dx, dy])
 
-    #     if theta > self.switch:
-    #         return self.x, self._update_y(self.y, self.mu, self.phi)
+    #     if self._trial is not None:
+    #         x0, y0, theta0, target0, step0 = self._trial
+    #         self._trial = None
+    #         rho = np.linalg.norm(target - target0) / np.linalg.norm(step0)
+    #         self.alpha_tr = np.clip(self.alpha_tr * (2 if (rho <= 0.5 and theta < theta0) else 1 / 4), 1 / 16, 1.0)
+    #         if not theta < theta0: # no decrease (or nan): undo the last step
+    #             self._log(f"step rejected, alpha {self.alpha_tr:.3g}")
+    #             return x0, y0
 
-    #     dx, dy = self._newton_step()
-    #     return self.x + dx, self.y + dy
+    #     a = self.alpha_tr
+    #     self._log(f"step fraction alpha {a:.3g}")
+    #     self._trial = (self.x.copy(), first_order_y, theta, target, step)
+        
+    #     return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
 
     def _glob(self):
 
         dx, dy = self._newton_step()
 
         first_order_y = self._update_y(self.y, self.mu, self.phi)
+
+        try:
+            dx, dy = self._newton_step()
+            
+        except np.linalg.LinAlgError: # singular KKT matrix: first-order update, restart the test
+            self._prev, self._prev_ok = None, False
+            return self.x, first_order_y
 
         X, Y = self.x + dx, self.y + dy
         ok = False
@@ -156,9 +137,6 @@ class QNC():
             X0, Y0, dx0, dy0 = self._prev # where the last prediction was made
 
             rel = lambda a, b: np.linalg.norm(a) / max(np.linalg.norm(b), np.finfo(float).eps)
-
-            # rho = max(np.linalg.norm(X - X0) / np.linalg.norm(dx0),
-            #         np.linalg.norm(Y - Y0) / np.linalg.norm(dy0))
 
             rho = max(rel(X - X0, dx0), rel(Y - Y0, dy0))    # did the predicted solution stay put?
 
@@ -169,11 +147,6 @@ class QNC():
         newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
         return (X, Y) if newton else (self.x, first_order_y)
 
-    def _secant_update(self,):
-
-
-        return
-
     def _newton_step(self):
 
         # local constraints
@@ -182,54 +155,57 @@ class QNC():
         hi = np.concatenate(self.hi_blocks)
         jac_hi = block_diag(*self.jac_hi_blocks)
         jac_phi = np.hstack(self.jac_phi_blocks)
-        phi = self.phi
 
         # retain only active inequalities
         active = gi >= -1e-8
         gi = gi[active]
         jac_gi = jac_gi[active, :]
 
-        # augmented-Lagrangian gradient
-        grad = np.concatenate([
-            sp.gradient(self.x, self.y, self.mu, self.data)
-            for sp in self.subproblems
-        ])
+        # KKT system in (dx, dy, dz_active, dw):  [H C'; C 0] [dx; dy; dz; dw] = -[grad; phi; gi; hi]
+        grad = self._aug_lag_grad(self.x) # the gradient whose Jacobian H approximates
+        C = np.vstack([jac_phi, jac_gi, jac_hi])
+        c = np.concatenate([self.phi, gi, hi])
+        nx, nc, nphi = self.x.size, c.size, len(self.phi)
 
-        # augmented-Lagrangian Hessian: forward differences of the full gradient at the current x, y, mu, z, w,
-        # one column per variable (n gradient evaluations), symmetrized
-        H = approx_fprime(self.x, self._aug_lag_grad)
-        H = 0.5 * (H + H.T)
+        # H = B + mu J'J: the penalty's Gauss-Newton term is exact, SR1 learns the rest
+        gn = jac_phi.T @ (self.mu[:, None] * jac_phi)
+        
+        def _step():
 
-        # diagnostic: the SR1 matrix B against the FD Hessian, relative errors in full and on the null space Z
-        # of the constraint Jacobians (the part of H that shapes dx)
-        B = self.sr1.get_matrix()
-        Z = null_space(np.vstack([jac_phi, jac_gi, jac_hi]))
-        rel = lambda M, N: np.linalg.norm(M - N) / np.linalg.norm(N) if N.size else np.nan
-        self.history["sr1_error"].append(rel(B, H))
-        self.history["sr1_reduced_error"].append(rel(Z.T @ B @ Z, Z.T @ H @ Z))
-        self._log(f"SR1 vs FD Hessian: relative error {self.history['sr1_error'][-1]:.2e}, "
-                  f"on the null space {self.history['sr1_reduced_error'][-1]:.2e}")
+            A = np.block([[self.sr1.get_matrix() + gn, C.T], 
+                          [C, np.zeros((nc, nc))]])
 
-        # SR1 approximation doesn't work well yet
-        # H = B
+            ans = np.linalg.solve(A, -np.concatenate([grad, c]))
+            return ans[:nx], ans[nx:nx + nphi]
 
-        nx, n_phi, n_g, n_h = self.x.size, len(phi), len(gi), len(hi)
-        O = np.zeros
+        # # augmented-Lagrangian gradient
+        # grad = np.concatenate([
+        #     sp.gradient(self.x, self.y, self.mu, self.data)
+        #     for sp in self.subproblems
+        # ])
 
-        # unknowns: dx, dy, dz_active, dw
-        A = np.block([
-            [H,              jac_phi.T,         jac_gi.T,          jac_hi.T],
-            [jac_phi,        O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
-            [jac_gi,         O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
-            [jac_hi,         O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]
-        ])
+        # # augmented-Lagrangian Hessian: forward differences of the full gradient at the current x, y, mu, z, w,
+        # # one column per variable (n gradient evaluations), symmetrized
+        # H = approx_fprime(self.x, self._aug_lag_grad)
+        # H = 0.5 * (H + H.T)
 
-        F = np.concatenate([grad, phi, gi, hi])
-        ans = np.linalg.solve(A, -F)
+        # nx, n_phi, n_g, n_h = self.x.size, len(self.phi), len(gi), len(hi)
+        # O = np.zeros
 
-        i = np.cumsum([nx, n_phi, n_g])
-        dx = ans[:i[0]]
-        dy = ans[i[0]:i[1]]
+        # # unknowns: dx, dy, dz_active, dw
+        # A = np.block([
+        #     [H,              jac_phi.T,         jac_gi.T,          jac_hi.T],
+        #     [jac_phi,        O((n_phi, n_phi)), O((n_phi, n_g)),   O((n_phi, n_h))],
+        #     [jac_gi,         O((n_g, n_phi)),   O((n_g, n_g)),     O((n_g, n_h))],
+        #     [jac_hi,         O((n_h, n_phi)),   O((n_h, n_g)),     O((n_h, n_h))]
+        # ])
+
+        # F = np.concatenate([grad, phi, gi, hi])
+        # ans = np.linalg.solve(A, -F)
+
+        # i = np.cumsum([nx, n_phi, n_g])
+        # dx = ans[:i[0]]
+        # dy = ans[i[0]:i[1]]
 
 
         # for _ in range(self.num_probes):
@@ -238,6 +214,22 @@ class QNC():
         #     t = np.sqrt(np.finfo(float).eps) * (1.0 + np.linalg.norm(self.x)) / max(np.linalg.norm(dx), 1e-300)
         #     self._secant(dx, (self._grad(self.x + t * dx) - r) / t, J @ dx)
         #     step = solve(self.B + gn)
+
+        # secant probes: difference the gradient along the current step (its exact curvature), update B by SR1,
+        # and recompute the step; each probe costs one gradient evaluation of every block
+        dx, dy = _step()
+
+        h = np.sqrt(np.finfo(float).eps) * (1.0 + np.linalg.norm(self.x))
+        
+        for _ in range(self.num_hess_probes):
+
+            u = dx / max(np.linalg.norm(dx), 1e-300) # unit step direction
+
+            Hu = (self._aug_lag_grad(self.x + h * u) - grad) / h
+
+            self.sr1.update(u, Hu - gn @ u)
+
+            dx, dy = _step()
 
         return dx, dy
 
