@@ -105,20 +105,19 @@ class Arc:
             optimizer.solve()
         v = jnp.asarray(optimizer.results["x"])
         x_new = x.at[self.idx].set(v)
-        hi = np.asarray(self.psi(v))
         pi = np.asarray(optimizer.results["pi"])  # [equalities, lower bounds, upper bounds]
 
         outputs["x"] = np.asarray(x_new)
         outputs["phi"] = np.asarray(phi(x_new))
         outputs["jac_phi"] = np.asarray(self.jac_phi(v, x))  # (n_phi, nv)
-        outputs["gi"] = np.asarray(gi(v))                     # dt bounds, <= 0
-        outputs["jac_gi"] = self.jac_gi                       # (n_gi, nv)
-        outputs["hi"] = hi                                    # psi = 0
-        outputs["jac_hi"] = np.asarray(self.jac_psi(v))      # (n_hi, nv)
+        # Jacobian of the active local constraints: the dt bounds that are active, then psi = 0 (always active)
+        active = np.asarray(gi(v)) >= -1e-8
+        outputs["jac_active"] = np.vstack([self.jac_gi[active], np.asarray(self.jac_psi(v))])  # (n_active, nv)
         # local multipliers of the Lagrangian f + z^T gi + w^T hi, kept for aug_lag_grad. OpenSQP's Lagrangian
         # is f - pi^T c with c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
-        self.z = pi[hi.size:]
-        self.w = -pi[:hi.size]
+        n_psi = pi.size - self.jac_gi.shape[0]
+        self.z = pi[n_psi:]
+        self.w = -pi[:n_psi]
 
     def gradient(self, x, y, mu, data):
         """Lagrangian gradient (least-squares local multipliers) projected onto the bounds."""
@@ -208,8 +207,8 @@ fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
 def draw(k):
     for a_ in ax: a_.clear()
 
-    ax[0].plot(*(np.concatenate([np.asarray(states(jnp.asarray(v)))[:, :2] for v in x_star.reshape(N, nv)]) * R_nm - [0, R_nm]).T, color="0.8", lw=4)
-    ax[1].plot((np.arange(s) + .5) / s, np.rad2deg(x_star.reshape(N, nv)[:, -m:].ravel()), color="0.8", lw=4)
+    ax[0].plot(*(np.concatenate([np.asarray(states(jnp.asarray(v)))[:, :2] for v in x_star.reshape(N, nv)]) * R_nm - [0, R_nm]).T, color="0.8", lw=6)
+    ax[1].plot((np.arange(s) + .5) / s, np.rad2deg(x_star.reshape(N, nv)[:, -m:].ravel()), color="0.8", lw=6)
     
     plot_trajectory(ax, iterates[k])
     

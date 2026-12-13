@@ -44,15 +44,11 @@ class QNC():
         self.kappa = kappa
         self.verbose = verbose
         self.y = np.zeros_like(self.mu) # Lagrange multipliers, one per coupling constraint
-        self.phi = None # coupling constraints at the current x, from the latest subproblem solve
-        self.jac_phi_blocks = [None] * len(subproblems) # d phi / d (block i variables), one per subproblem
-        self.gi_blocks = [None] * len(subproblems) # local inequality constraints gi <= 0 of each block; zero-length if none
-        self.jac_gi_blocks = [None] * len(subproblems) # d gi / d (block i variables); (0, n_i) if none
-        self.hi_blocks = [None] * len(subproblems) # local equality constraints hi = 0 of each block; zero-length if none
-        self.jac_hi_blocks = [None] * len(subproblems) # d hi / d (block i variables); (0, n_i) if none
 
-        # one SR1 approximation B (n, n) of the full augmented-Lagrangian Hessian, updated once per sweep;
-        # maintained but not used yet (the Newton step uses the finite-difference Hessian)
+        self.phi = None # coupling constraints at the current x, from the latest subproblem solve
+        self.jac_phi_blocks = [None] * len(subproblems)
+        self.jac_active_blocks = [None] * len(subproblems)
+
         self.sr1 = SR1()
         self.sr1.initialize(self.x.size, "hess")
 
@@ -119,8 +115,6 @@ class QNC():
 
     def _glob(self):
 
-        dx, dy = self._newton_step()
-
         first_order_y = self._update_y(self.y, self.mu, self.phi)
 
         try:
@@ -149,22 +143,14 @@ class QNC():
 
     def _newton_step(self):
 
-        # local constraints
-        gi = np.concatenate(self.gi_blocks)
-        jac_gi = block_diag(*self.jac_gi_blocks)
-        hi = np.concatenate(self.hi_blocks)
-        jac_hi = block_diag(*self.jac_hi_blocks)
         jac_phi = np.hstack(self.jac_phi_blocks)
 
-        # retain only active inequalities
-        active = gi >= -1e-8
-        gi = gi[active]
-        jac_gi = jac_gi[active, :]
+        grad = self._aug_lag_grad(self.x)
 
-        # KKT system in (dx, dy, dz_active, dw):  [H C'; C 0] [dx; dy; dz; dw] = -[grad; phi; gi; hi]
-        grad = self._aug_lag_grad(self.x) # the gradient whose Jacobian H approximates
-        C = np.vstack([jac_phi, jac_gi, jac_hi])
-        c = np.concatenate([self.phi, gi, hi])
+        A = block_diag(*self.jac_active_blocks)
+        C = np.vstack([jac_phi, A])
+        c = np.concatenate([self.phi, np.zeros(A.shape[0])])
+
         nx, nc, nphi = self.x.size, c.size, len(self.phi)
 
         # H = B + mu J'J: the penalty's Gauss-Newton term is exact, SR1 learns the rest
@@ -260,10 +246,7 @@ class QNC():
 
                 # local constraints and their Jacobians may be zero-length
                 self.jac_phi_blocks[j] = np.atleast_2d(outputs.pop("jac_phi"))
-                self.gi_blocks[j] = np.atleast_1d(outputs.pop("gi"))
-                self.jac_gi_blocks[j] = np.atleast_2d(outputs.pop("jac_gi"))
-                self.hi_blocks[j] = np.atleast_1d(outputs.pop("hi"))
-                self.jac_hi_blocks[j] = np.atleast_2d(outputs.pop("jac_hi"))
+                self.jac_active_blocks[j] = np.atleast_2d(outputs.pop("jac_active"))
 
                 self.data.update(outputs)  # any other output is shared through data
 
@@ -328,10 +311,10 @@ class QNC():
             #     self.success = optimality <= opt_tol
             #     break
 
-            first_order_y = self._update_y(self.y, self.mu, self.phi)
+            # first_order_y = self._update_y(self.y, self.mu, self.phi)
 
-            # primal-dual Newton step, assembled from the blocks' latest outputs
-            dx, dy = self._newton_step()
+            # # primal-dual Newton step, assembled from the blocks' latest outputs
+            # dx, dy = self._newton_step()
 
             # accept the full Newton step, or fall back to first_order_y with x unchanged
             # x_new, y_new = self._trust_region(dx, dy, first_order_y)
@@ -430,15 +413,17 @@ if __name__ == "__main__":
             v_np = np.asarray(v_new)
             has_lower, has_upper = np.isfinite(xl), np.isfinite(xu)
             eye = np.eye(v_np.size)
-            outputs["gi"] = np.concatenate([(xl - v_np)[has_lower], (v_np - xu)[has_upper]])
-            outputs["jac_gi"] = np.vstack([-eye[has_lower], eye[has_upper]]) # (n_bounds, n_block)
-            # no local equality constraints: 0 rows, one column per block variable
-            outputs["hi"] = np.zeros(0)
-            outputs["jac_hi"] = np.zeros((0, v_np.size))
+
+            jac_gi = np.vstack([-eye[has_lower], eye[has_upper]]) # (n_bounds, n_block)
+            jac_hi = np.zeros((0, v_np.size)) # no local equality constraints
+            gi = np.concatenate([(xl - v_np)[has_lower], (v_np - xu)[has_upper]])
+            active = gi >= -1e-8 # or: self.z > 0, the solver's own active set
+            outputs["jac_active"] = np.vstack([jac_gi[active], jac_hi])
+
             # local multipliers, one per gi / hi. OpenSQP writes a lower bound as v - xl >= 0 with
             # Lagrangian f - pi^T c, so pi is z for gi = xl - v <= 0 directly; its pi lists the
             # (finite) lower then upper bounds, the same order as gi (no general constraints here)
-            self.z = np.asarray(optimizer.results['pi'], dtype=float)[:outputs["gi"].size]
+            self.z = np.asarray(optimizer.results['pi'], dtype=float)[:gi.size]
 
         def phi(self, v, other):
             x1, s = v[0], v[1]
@@ -522,11 +507,7 @@ if __name__ == "__main__":
             outputs["x"] = x_new
             outputs["phi"] = np.asarray(phi)
             outputs["jac_phi"] = np.asarray(jac_phi)
-            # no local constraints: 0 rows, one column per block variable
-            outputs["gi"] = np.zeros(0)
-            outputs["jac_gi"] = np.zeros((0, v_new.size))
-            outputs["hi"] = np.zeros(0)
-            outputs["jac_hi"] = np.zeros((0, v_new.size))
+            outputs["jac_active"] = np.zeros((0, v_new.size)) # no local constraints
 
         def phi(self, v, other):
             x2 = v[0]
