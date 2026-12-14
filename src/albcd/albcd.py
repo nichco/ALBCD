@@ -1,7 +1,6 @@
 import time
 from typing import Optional, Sequence, Union
 import numpy as np
-from scipy.optimize import BFGS
 from types import SimpleNamespace
 from collections import defaultdict
 
