@@ -177,6 +177,7 @@ class QNC():
         dx, dy = _step()
 
         h = np.sqrt(np.finfo(float).eps) * (1.0 + np.linalg.norm(self.x))
+        # h = 1e-6 # too sensitive to bad scaling...
         
         for _ in range(self.num_hess_probes):
 
