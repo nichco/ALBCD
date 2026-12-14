@@ -2,8 +2,8 @@ import time
 from typing import Callable, Optional, Sequence
 import numpy as np
 from collections import defaultdict
-from scipy.linalg import block_diag, null_space
-from scipy.optimize import approx_fprime, SR1
+from scipy.linalg import block_diag
+from scipy.optimize import SR1
 
 class QNC():
 
@@ -83,35 +83,6 @@ class QNC():
         y_new = np.clip(y_new, -self.max_y, self.max_y)
 
         return y_new
-
-    # def _trust_region(self, dx, dy, first_order_y):
-
-    #     # Trust fraction alpha in [1/16, 1] between the first-order update and the Newton step:
-    #     #     x+ = x + alpha dx,   y+ = (1 - alpha) first_order_y + alpha (y + dy)
-    #     # The last step is judged after the block coordinate descent that followed it:
-    #     #     good  <=>  theta decreased and the Newton target computed now agrees with the one predicted last time
-    #     #                (rho = |target shift| / |last Newton step| <= 1/2)
-    #     #     alpha <- clip(2 alpha if good else alpha / 4, 1/16, 1)
-    #     # and a step after which theta did not decrease is undone (x back, y = first-order update there)
-
-    #     theta = max(self.history["feasibility"][-1] / self.feas_tol,
-    #                 self.history["optimality"][-1] / self.opt_tol)
-    #     target, step = np.concatenate([self.x + dx, self.y + dy]), np.concatenate([dx, dy])
-
-    #     if self._trial is not None:
-    #         x0, y0, theta0, target0, step0 = self._trial
-    #         self._trial = None
-    #         rho = np.linalg.norm(target - target0) / np.linalg.norm(step0)
-    #         self.alpha_tr = np.clip(self.alpha_tr * (2 if (rho <= 0.5 and theta < theta0) else 1 / 4), 1 / 16, 1.0)
-    #         if not theta < theta0: # no decrease (or nan): undo the last step
-    #             self._log(f"step rejected, alpha {self.alpha_tr:.3g}")
-    #             return x0, y0
-
-    #     a = self.alpha_tr
-    #     self._log(f"step fraction alpha {a:.3g}")
-    #     self._trial = (self.x.copy(), first_order_y, theta, target, step)
-        
-    #     return self.x + a * dx, (1 - a) * first_order_y + a * (self.y + dy)
 
     def _glob(self):
 
@@ -272,13 +243,8 @@ class QNC():
             tol = opt_tol * max(1.0, self.kappa * feas / self.feas_tol)
 
             if optimality <= tol:
-                self._log(f"inner loop converged with optimality {optimality:.3e} (tolerance {tol:.3e}) in {i + 1} iterations")
+                self._log(f"inner loop converged with optimality {optimality:.3e} (tol. {tol:.3e}) in {i + 1} iterations")
                 break
-
-            # exact albcd
-            # if opt <= opt_tol:
-            #     self._log(f"inner loop converged with optimality {opt:.3e} in {i + 1} iterations")
-            #     break
 
         else: self._log(f"inner loop failed with optimality {optimality:.3e} in {i + 1} iterations")
 
@@ -306,22 +272,9 @@ class QNC():
                 self.success = True
                 break
 
-            # old: stop as soon as the iterate is feasible
-            # if feas <= feas_tol:
-            #     self.success = optimality <= opt_tol
-            #     break
-
-            # first_order_y = self._update_y(self.y, self.mu, self.phi)
-
-            # # primal-dual Newton step, assembled from the blocks' latest outputs
-            # dx, dy = self._newton_step()
-
-            # accept the full Newton step, or fall back to first_order_y with x unchanged
-            # x_new, y_new = self._trust_region(dx, dy, first_order_y)
-
             x_new, y_new = self._glob()
 
-            # primal-dual update
+            # full primal-dual update
             self.x = x_new
             self.y = y_new
 
