@@ -57,7 +57,6 @@ class QNC():
 
         # new glob setup
         self._prev = None
-        self._prev_ok = False
 
         # history dictionary
         self.history = defaultdict(list)
@@ -92,7 +91,7 @@ class QNC():
             dx, dy = self._newton_step()
             
         except np.linalg.LinAlgError: # singular KKT matrix: first-order update, restart the test
-            self._prev, self._prev_ok = None, False
+            self._prev = None
             return self.x, first_order_y
 
         X, Y = self.x + dx, self.y + dy
@@ -107,7 +106,7 @@ class QNC():
 
             ok = rho <= 0.5
 
-        newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
+        newton, self._prev = ok, (X, Y, dx, dy)
         return (X, Y) if newton else (self.x, first_order_y)
 
     def _newton_step(self):
