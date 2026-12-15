@@ -11,6 +11,7 @@ from matplotlib.animation import FuncAnimation, PillowWriter
 from my2 import QNC
 import warnings
 warnings.filterwarnings("ignore")
+from scipy.optimize import lsq_linear
 
 N, s = 3, 24        # arcs, segments
 m = s // N          # segments per arc
@@ -62,41 +63,31 @@ def phi(x):
                             for j in range(N - 1)])
 
 
-# def lagrangian(x, y, z, w, mu):
-#     """Augmented Lagrangian of the full problem; z and w multiply every arc's gi and psi, in arc order."""
-#     v = x.reshape(N, nv)
-#     c = phi(x)
-#     g = jnp.concatenate([gi(v[i]) for i in range(N)])
-#     h = jnp.concatenate([psi(v[i], i) for i in range(N)])
-#     return m * jnp.sum(v[:, 4]) + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2) + jnp.sum(z * g) + jnp.sum(w * h)
-
-
-# hessian = jax.jit(jax.hessian(lagrangian))  # w.r.t. x, (N nv, N nv)
-
-
 class Arc:
+    """Block i: the variables v of arc i, with local constraints psi(v) = 0 and gi(v) <= 0 (bounds)."""
 
     def __init__(self, i):
-        self.i, self.idx = i, slice(i * nv, (i + 1) * nv)
-
+        self.idx = slice(i * nv, (i + 1) * nv)
         phi_v = lambda v, x: phi(x.at[self.idx].set(v))  # phi as a function of this arc's variables
 
-        def augmented_lagrangian(v, x, y, mu):
+        def merit_fun(v, x, y, mu):
+            """L_mu = f_i + y^T phi + mu/2 |phi|^2, with f_i = m dt_i this arc's share of tf."""
             c = phi_v(v, x)
-            return m * v[4] + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2)  # m dt_i is this arc's share of tf
+            return m * v[4] + jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2)
 
-        self.obj = jax.jit(augmented_lagrangian)
-        self.grad = jax.jit(jax.grad(augmented_lagrangian))
+        self.merit_fun = jax.jit(merit_fun)
+        self.grad_merit_fun = jax.jit(jax.grad(merit_fun))
         self.psi = jax.jit(lambda v: psi(v, i))
         self.jac_psi = jax.jit(jax.jacfwd(lambda v: psi(v, i)))
         self.jac_phi = jax.jit(jax.jacfwd(phi_v))
         self.jac_gi = np.vstack([-np.eye(nv)[lb], np.eye(nv)[ub]])  # constant: the bounds are linear
 
     def solve(self, x, y, mu, data, outputs):
+        """min_v L_mu(v)  s.t.  psi(v) = 0,  gi(v) <= 0."""
         x, y, mu = jnp.asarray(x), jnp.asarray(y), jnp.asarray(mu)
         prob = mo.ProblemLite(x0=np.array(x[self.idx]),
-                              obj=lambda v: float(self.obj(v, x, y, mu)),
-                              grad=lambda v: np.asarray(self.grad(v, x, y, mu)),
+                              obj=lambda v: float(self.merit_fun(v, x, y, mu)),
+                              grad=lambda v: np.asarray(self.grad_merit_fun(v, x, y, mu)),
                               con=lambda v: np.asarray(self.psi(v)),
                               jac=lambda v: np.asarray(self.jac_psi(v)),
                               xl=xl, xu=xu, cl=0., cu=0.)
@@ -105,33 +96,31 @@ class Arc:
             optimizer.solve()
         v = jnp.asarray(optimizer.results["x"])
         x_new = x.at[self.idx].set(v)
-        pi = np.asarray(optimizer.results["pi"])  # [equalities, lower bounds, upper bounds]
 
+        # local multipliers of L = L_mu + z^T gi + w^T psi. OpenSQP's Lagrangian is f - pi^T c with
+        # c = [psi, v - xl, xu - v], so w = -pi of the equalities and z = pi of the bounds
+        pi = np.asarray(optimizer.results["pi"])
+        n_psi = pi.size - self.jac_gi.shape[0]
+        self.w, self.z = -pi[:n_psi], pi[n_psi:]
+
+        active = np.asarray(gi(v)) >= -1e-8  # active bounds; psi = 0 is always active
         outputs["x"] = np.asarray(x_new)
         outputs["phi"] = np.asarray(phi(x_new))
         outputs["jac_phi"] = np.asarray(self.jac_phi(v, x))  # (n_phi, nv)
-        # Jacobian of the active local constraints: the dt bounds that are active, then psi = 0 (always active)
-        active = np.asarray(gi(v)) >= -1e-8
         outputs["jac_active"] = np.vstack([self.jac_gi[active], np.asarray(self.jac_psi(v))])  # (n_active, nv)
-        # local multipliers of the Lagrangian f + z^T gi + w^T hi, kept for aug_lag_grad. OpenSQP's Lagrangian
-        # is f - pi^T c with c = psi, v - xl, xu - v, so z = pi of the bounds and w = -pi of the equalities
-        n_psi = pi.size - self.jac_gi.shape[0]
-        self.z = pi[n_psi:]
-        self.w = -pi[:n_psi]
 
-    def gradient(self, x, y, mu, data):
-        """Lagrangian gradient (least-squares local multipliers) projected onto the bounds."""
+    def residual(self, x, y, mu, data, refit=False):
         v = x[self.idx]
-        g = np.asarray(self.grad(v, x, y, mu))
-        J = np.asarray(self.jac_psi(v))
-        lam = np.linalg.lstsq(J.T, g, rcond=None)[0]
-        return v - np.clip(v - (g - J.T @ lam), xl, xu)
-
-    def aug_lag_grad(self, x, y, mu, data):
-        """Raw (unprojected) gradient of this arc's Lagrangian m dt_i + y^T phi + mu/2 |phi|^2 + z^T gi + w^T psi
-        w.r.t. its variables, at the local multipliers z (bounds) and w (psi) of its latest solve."""
-        v = x[self.idx]
-        return np.asarray(self.grad(v, x, y, mu)) + self.jac_gi.T @ self.z + np.asarray(self.jac_psi(v)).T @ self.w
+        g = np.asarray(self.grad_merit_fun(v, x, y, mu))
+        Jpsi = np.asarray(self.jac_psi(v))
+        if refit:                                   # multipliers minimizing the residual at x
+            act = np.asarray(gi(v)) >= -1e-8
+            A = np.vstack([Jpsi, self.jac_gi[act]])
+            lo = np.r_[np.full(Jpsi.shape[0], -np.inf), np.zeros(act.sum())]   # w free, z >= 0
+            lam = lsq_linear(A.T, -g, bounds=(lo, np.inf)).x if act.any() else np.linalg.lstsq(A.T, -g, rcond=None)[0]
+            self.w = lam[:Jpsi.shape[0]]
+            self.z = np.zeros(self.jac_gi.shape[0]); self.z[act] = lam[Jpsi.shape[0]:]
+        return g + self.jac_gi.T @ self.z + Jpsi.T @ self.w
 
 
 # initial guess: thrust angle swept linearly from 70 to -50 deg over tf = 0.6, states marched
@@ -156,8 +145,7 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           opt_tol=1e-7,
           max_outer_iter=200,
           max_inner_iter=100,
-        #   hessian=hessian
-          )
+          kappa=100,)
 opt.solve()
 
 v = opt.x.reshape(N, nv)

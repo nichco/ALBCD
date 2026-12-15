@@ -105,9 +105,7 @@ class QNC():
 
             rho = max(rel(X - X0, dx0), rel(Y - Y0, dy0))    # did the predicted solution stay put?
 
-            moved = max(rel(self.x - X0, dx0), rel(self.y - Y0, dy0))  # did we move enough to test that?
-
-            ok = rho <= 0.5 and moved >= 1e-3
+            ok = rho <= 0.5
 
         newton, self._prev, self._prev_ok = ok and self._prev_ok, (X, Y, dx, dy), ok
         return (X, Y) if newton else (self.x, first_order_y)
@@ -116,7 +114,8 @@ class QNC():
 
         jac_phi = np.hstack(self.jac_phi_blocks)
 
-        grad = self._aug_lag_grad(self.x)
+        # grad = self._aug_lag_grad(self.x)
+        grad = self._grad(self.x)
 
         A = block_diag(*self.jac_active_blocks)
         C = np.vstack([jac_phi, A])
@@ -129,17 +128,11 @@ class QNC():
         
         def _step():
 
-            A = np.block([[self.sr1.get_matrix() + gn, C.T], 
+            K = np.block([[self.sr1.get_matrix() + gn, C.T], 
                           [C, np.zeros((nc, nc))]])
 
-            ans = np.linalg.solve(A, -np.concatenate([grad, c]))
+            ans = np.linalg.solve(K, -np.concatenate([grad, c]))
             return ans[:nx], ans[nx:nx + nphi]
-
-        # # augmented-Lagrangian gradient
-        # grad = np.concatenate([
-        #     sp.gradient(self.x, self.y, self.mu, self.data)
-        #     for sp in self.subproblems
-        # ])
 
         # # augmented-Lagrangian Hessian: forward differences of the full gradient at the current x, y, mu, z, w,
         # # one column per variable (n gradient evaluations), symmetrized
@@ -183,7 +176,8 @@ class QNC():
 
             u = dx / max(np.linalg.norm(dx), 1e-300) # unit step direction
 
-            Hu = (self._aug_lag_grad(self.x + h * u) - grad) / h
+            # Hu = (self._aug_lag_grad(self.x + h * u) - grad) / h
+            Hu = (self._grad(self.x + h * u) - grad) / h
 
             self.sr1.update(u, Hu - gn @ u)
 
@@ -191,22 +185,21 @@ class QNC():
 
         return dx, dy
 
-    def _aug_lag_grad(self, x):
-
-        # full gradient of the augmented Lagrangian merit function; each block's callback adds its local
-        # constraint terms with its own multipliers from its latest solve
-
+    def _grad(self, x, refit=False):
+    
+        # assemble the full Lagrangian gradient
+        # grad = grad_L_mu + jac_phi.T @ (y + mu * phi) + jac_gi.T @ z + jac_hi.T @ w
+    
         grad = np.zeros_like(x)
-        for sp in self.subproblems:
-            grad[sp.idx] = sp.aug_lag_grad(x, self.y, self.mu, self.data)
 
+        for sp in self.subproblems:
+            grad[sp.idx] = sp.residual(x, self.y, self.mu, self.data, refit=refit)
+    
         return grad
 
     def _block_coordinate_descent(self, opt_tol):
 
         for i in range(self.max_inner_iter):
-
-            x_old = self.x.copy() # start of the sweep, for the SR1 pair
 
             for j, subproblem in enumerate(self.subproblems):
 
@@ -224,16 +217,7 @@ class QNC():
 
                 self.history["x"].append(self.x.copy())
 
-            # one SR1 update per sweep from the secant pair across the whole sweep; both gradients are taken
-            # at the same y, mu, z, w and data, so q measures curvature in x only
-            s = self.x - x_old
-
-            if np.linalg.norm(s) > 1e-8 * max(1.0, np.linalg.norm(x_old)): # skip a negligible displacement
-                q = self._aug_lag_grad(self.x) - self._aug_lag_grad(x_old)
-                self.sr1.update(s, q) # SciPy skips the update if |s^T (q - B s)| <= 1e-8 |s| |q - B s|
-
-            optimality = max(np.linalg.norm(sp.gradient(self.x, self.y, self.mu, self.data), ord=np.inf)
-                                for sp in self.subproblems)
+            optimality = np.linalg.norm(self._grad(self.x, refit=True), ord=np.inf)
             self.history["optimality"].append(optimality)
 
             feas = np.max(np.abs(self.phi), initial=0.0)
@@ -319,7 +303,7 @@ if __name__ == "__main__":
 
         idx = slice(0, 2) # owns x1, s
 
-        def objective(self, v, other, y, mu):
+        def merit_fun(self, v, other, y, mu):
             x1 = v[0]
             s = v[1]
             x2 = other[0]
@@ -336,7 +320,7 @@ if __name__ == "__main__":
             xl = np.array([-np.inf, 0])
             xu = np.array([np.inf, np.inf])
 
-            jax_obj = lambda v: self.objective(v, other, y, mu)
+            jax_obj = lambda v: self.merit_fun(v, other, y, mu)
 
             jaxprob = mo.JaxProblem(x0=v0, jax_obj=jax_obj, xl=xl, xu=xu)
 
@@ -344,12 +328,6 @@ if __name__ == "__main__":
             optimizer.solve()
             # optimizer.print_results()
             v_new = optimizer.results['x']
-
-            # No general (in)equality constraints at the block level -- only box
-            # bounds -- so cache the bounds for the projected-gradient stationarity
-            # check in residual() instead of constraint multipliers/Jacobian.
-            self._xl = xl
-            self._xu = xu
 
             x_new = np.concatenate([v_new, x[2:]])
 
@@ -378,53 +356,45 @@ if __name__ == "__main__":
             # Lagrangian f - pi^T c, so pi is z for gi = xl - v <= 0 directly; its pi lists the
             # (finite) lower then upper bounds, the same order as gi (no general constraints here)
             self.z = np.asarray(optimizer.results['pi'], dtype=float)[:gi.size]
+            self.jac_gi = jac_gi
+
+            self.bound_offset = np.concatenate([-xl[has_lower], xu[has_upper]])   # gi = jac_gi @ v - bound_offset
 
         def phi(self, v, other):
             x1, s = v[0], v[1]
             x2 = other[0]
             return jnp.atleast_1d(-1 * (x1**2 + x2**2) + 0.5**2 + s)
 
-        # def gradient(self, x, y, mu, data) -> np.ndarray:
-        def gradient(self, x, y, mu, data, project: bool = True) -> np.ndarray:
+        # def residual(self, x, y, mu, data) -> np.ndarray:
 
-            # return the subproblem's Lagrangian gradient
+        #     # returns the gradient of the subproblem's Lagrangian L = L_mu + w^T h_i + z^T g_i
+        #     # L_mu is the augmented Lagrangian merit function f + y^T phi + mu/2 |phi|^2
+        #     # The gradient of L is: grad_f + J_phi^T (y + mu phi) + J_gi^T z + J_hi^T w
 
-            v = jnp.asarray(x[:2])
-            other = jnp.asarray(x[2:])
-            grad_f = jax.grad(self.objective)(v, other, y, mu)
+        #     # bounds should be treated as local constraints for this residual
 
-            v = np.asarray(v)
-            grad_f = np.asarray(grad_f)
+        #     v = jnp.asarray(x[:2])
+        #     other = jnp.asarray(x[2:])
 
-            # raw gradient of the augmented Lagrangian w.r.t. this block's variables
-            if not project:
-                return grad_f
+        #     grad_L_mu = np.asarray(jax.grad(self.merit_fun)(v, other, y, mu))
 
-            # projected-gradient stationarity residual for box-constrained v:
-            # zero iff v satisfies the KKT conditions for xl <= v <= xu
-            proj = np.clip(v - grad_f, self._xl, self._xu)
-            grad = v - proj
-            return grad
+        #     # return grad_L_mu + jac_gi.T @ self.z + jac_hi.T @ w
+        #     return grad_L_mu + self.jac_gi.T @ self.z # no local equality constraints
 
-        def aug_lag_grad(self, x, y, mu, data) -> np.ndarray:
-
-            # raw (unprojected) gradient w.r.t. this block's variables (x1, s) of its Lagrangian
-            #     objective(v; y, mu) + z^T gi(v)
-            # at the local multipliers z of the latest solve. gi = [0 - s] (the bound s >= 0, in solve's order), no hi
-
-            v = jnp.asarray(x[:2])
-            other = jnp.asarray(x[2:])
-            grad_f = np.asarray(jax.grad(self.objective)(v, other, y, mu))
-            jac_gi = np.array([[0.0, -1.0]])
-
-            return grad_f + jac_gi.T @ self.z
+        def residual(self, x, y, mu, data, refit=False) -> np.ndarray:
+            v = jnp.asarray(x[:2]); other = jnp.asarray(x[2:])
+            grad_L_mu = np.asarray(jax.grad(self.merit_fun)(v, other, y, mu))
+            if refit:   # multipliers minimizing the residual: z >= 0 on active bounds, 0 elsewhere
+                active = self.jac_gi @ np.asarray(v) - self.bound_offset >= -1e-8
+                self.z = np.where(active, np.maximum(0.0, -self.jac_gi @ grad_L_mu), 0.0)
+            return grad_L_mu + self.jac_gi.T @ self.z
 
 
     class Subproblem2():
 
         idx = slice(2, 3) # owns x2
 
-        def objective(self, v, other, y, mu):
+        def merit_fun(self, v, other, y, mu):
             x2 = v[0]
             x1, s = other[0], other[1]
             obj = jnp.squeeze(x1**2 + x2**2 - 1.5 * x1 * x2)
@@ -437,7 +407,7 @@ if __name__ == "__main__":
             v0 = np.asarray(x[2:], dtype=float)
             other = jnp.asarray(x[:2])
 
-            jax_obj = lambda v: self.objective(v, other, y, mu)
+            jax_obj = lambda v: self.merit_fun(v, other, y, mu)
 
             jaxprob = mo.JaxProblem(x0=v0, jax_obj=jax_obj)
 
@@ -445,11 +415,6 @@ if __name__ == "__main__":
             optimizer.solve()
             # optimizer.print_results()
             v_new = optimizer.results['x']
-
-            # No box bounds on this block either -- record unbounded limits so
-            # residual() can use the same projected-gradient check.
-            self._xl = np.full_like(v_new, -np.inf)
-            self._xu = np.full_like(v_new, np.inf)
 
             x_new = np.concatenate([x[:2], v_new])
 
@@ -468,37 +433,25 @@ if __name__ == "__main__":
             x1, s = other[0], other[1]
             return jnp.atleast_1d(-1 * (x1**2 + x2**2) + 0.5**2 + s)
 
-        # def gradient(self, x, y, mu, data) -> np.ndarray:
-        def gradient(self, x, y, mu, data, project: bool = True) -> np.ndarray:
+        def residual(self, x, y, mu, data, refit=False) -> np.ndarray:
+        
+            # returns the gradient of the subproblem's Lagrangian L = L_mu + w^T h_i + z^T g_i
+            # L_mu is the augmented Lagrangian merit function f + y^T phi + mu/2 |phi|^2
+            # The gradient of L is: grad_f + J_phi^T (y + mu phi) + J_gi^T z + J_hi^T w
+        
+            # bounds should be treated as local constraints for this residual
+        
+            v = jnp.asarray(x[2:])        # x2, this block's variable
+            other = jnp.asarray(x[:2])    # x1, s
+        
+            grad_L_mu = np.asarray(jax.grad(self.merit_fun)(v, other, y, mu))
+        
+            # return grad_L_mu + jac_gi.T @ self.z + jac_hi.T @ w
+            return grad_L_mu # no local constraints
 
-            # return the subproblem's Lagrangian gradient
 
-            v = jnp.asarray(x[2:])
-            other = jnp.asarray(x[:2])
-            grad_f = jax.grad(self.objective)(v, other, y, mu)
 
-            v = np.asarray(v)
-            grad_f = np.asarray(grad_f)
-
-            # raw gradient of the augmented Lagrangian w.r.t. this block's variables
-            if not project:
-                return grad_f
-
-            # projected-gradient stationarity residual for box-constrained v:
-            # zero iff v satisfies the KKT conditions for xl <= v <= xu
-            proj = np.clip(v - grad_f, self._xl, self._xu)
-            grad = v - proj
-            return grad
-
-        def aug_lag_grad(self, x, y, mu, data) -> np.ndarray:
-
-            # raw (unprojected) gradient w.r.t. this block's variable (x2) of its Lagrangian
-            # objective(v; y, mu); this block has no local constraints
-
-            v = jnp.asarray(x[2:])
-            other = jnp.asarray(x[:2])
-
-            return np.asarray(jax.grad(self.objective)(v, other, y, mu))
+        
 
     v_init = np.array([-0.5, 0.0, 1.0])
 
