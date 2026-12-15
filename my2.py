@@ -1,5 +1,5 @@
 import time
-from typing import Callable, Optional, Sequence
+from typing import Optional, Sequence
 import numpy as np
 from collections import defaultdict
 from scipy.linalg import block_diag
@@ -176,7 +176,6 @@ class QNC():
 
             u = dx / max(np.linalg.norm(dx), 1e-300) # unit step direction
 
-            # Hu = (self._aug_lag_grad(self.x + h * u) - grad) / h
             Hu = (self._grad(self.x + h * u) - grad) / h
 
             self.sr1.update(u, Hu - gn @ u)

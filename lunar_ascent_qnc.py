@@ -139,12 +139,12 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           x0=x0,
           mu0=np.full(5 * (N - 1), 10.0),
           max_mu=1e2,
-          rho=1.5,
+          rho=1,#1.5, # mu stays constant for now
           tau=0.5,
           feas_tol=1e-7,
           opt_tol=1e-7,
           max_outer_iter=200,
-          max_inner_iter=100,
+          max_inner_iter=1,#100, # ADMM?
           kappa=100,)
 opt.solve()
 
