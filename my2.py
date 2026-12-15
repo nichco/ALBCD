@@ -157,14 +157,6 @@ class QNC():
         # dx = ans[:i[0]]
         # dy = ans[i[0]:i[1]]
 
-
-        # for _ in range(self.num_probes):
-
-        #     dx = step[0]
-        #     t = np.sqrt(np.finfo(float).eps) * (1.0 + np.linalg.norm(self.x)) / max(np.linalg.norm(dx), 1e-300)
-        #     self._secant(dx, (self._grad(self.x + t * dx) - r) / t, J @ dx)
-        #     step = solve(self.B + gn)
-
         # secant probes: difference the gradient along the current step (its exact curvature), update B by SR1,
         # and recompute the step; each probe costs one gradient evaluation of every block
         dx, dy = _step()

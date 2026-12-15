@@ -144,7 +144,7 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           feas_tol=1e-7,
           opt_tol=1e-7,
           max_outer_iter=200,
-          max_inner_iter=1,#100, # ADMM?
+          max_inner_iter=10,#100, # ADMM?
           kappa=100,)
 opt.solve()
 
