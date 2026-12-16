@@ -10,8 +10,9 @@ works in the variables x = X_SCALER * v that OpenSQP sees inside each block inst
 gradient, which weights the weight copy 1e3x and the load copies 1e2x, so the same opt_tol is far stricter. Either
 way OpenSQP gets X_SCALER inside each block, and the local constraints in QNC's Newton step are scaled by C_SCALER.
 
-Each block computes the quantities it takes from the other block (the weight for aero, the loads for struct) from x
-itself rather than from data: after a Newton step, or at a Hessian probe point, data would hold an older x's values.
+QNC gets the coupling constraints phi and their Jacobian once, as functions of its full x (phi_qnc, jac_phi_qnc). Each
+block computes the quantities it takes from the other block (the weight for aero, the loads for struct) from x itself,
+so nothing is shared through QNC's data.
 """
 import os
 import sys
@@ -69,11 +70,17 @@ def weight_of(s):
     return structures_model(s[num_cp_thickness:], s[:num_cp_thickness])[1]
 
 
+def phi(xp):
+    """the coupling constraints at the physical x"""
+    a, s = xp[AERO], xp[STRUCT]
+    return coupling(wing_loads(a), s[num_cp_thickness:], weight_of(s), a[-1])
+
+
 class Block:
     """
     One block of x, in QNC's interface: solve() runs OpenSQP on the block's augmented Lagrangian merit function and
-    returns its new variables, phi, and the Jacobians of phi and of the active local constraints; residual() is the
-    gradient of the block's Lagrangian L_mu + w^T hi + z^T gi w.r.t. QNC's x[idx] at any x.
+    returns its new variables and the Jacobian of its active local constraints; residual() is the gradient of the
+    block's Lagrangian L_mu + w^T hi + z^T gi w.r.t. QNC's x[idx] at any x.
 
     Subclasses define idx (the block's slice of x), X_SCALER, C_SCALER, other(x) (what the merit function takes from
     the rest of x), merit(v, other, y, mu) and local_constraints(v) (hi = 0, or gi <= 0 for the struct block), all
@@ -85,7 +92,6 @@ class Block:
         self.merit_jit = jax.jit(self.merit)
         self.grad_merit = jax.jit(jax.grad(self.merit))
         self.con, self.jac = jax.jit(self.local_constraints), jax.jit(jax.jacrev(self.local_constraints))
-        self.jac_phi_v = jax.jit(jax.jacfwd(self.phi))
 
     def unscale(self, x):
         """physical v and other from QNC's x"""
@@ -94,7 +100,7 @@ class Block:
 
     def sqp(self, x, y, mu, con, jac, **bounds):
         """OpenSQP on the block's merit function from x's values, subject to con(v) (with cl, cu) and the bounds
-        xl, xu in **bounds; the block's new physical v, OpenSQP's pi and the block's other."""
+        xl, xu in **bounds; the block's new physical v and OpenSQP's pi."""
         v0, other = self.unscale(x)
         y, mu = jnp.asarray(y), jnp.asarray(mu)
         # jnp.asarray: modopt passes numpy arrays, which jax.jit would compile for separately
@@ -108,7 +114,7 @@ class Block:
         optimizer = mo.OpenSQP(prob, maxiter=50, opt_tol=1e-8, feas_tol=1e-9, turn_off_outputs=True)
         optimizer.solve()
         # OpenSQP's x is in its scaled variables, and its pi are those of the constraints scaled by C_SCALER
-        return jnp.asarray(optimizer.results['x'] / self.X_SCALER), np.asarray(optimizer.results['pi']), other
+        return jnp.asarray(optimizer.results['x'] / self.X_SCALER), np.asarray(optimizer.results['pi'])
 
     def local(self, v):
         """the scaled local constraints at v and their Jacobian w.r.t. the scaled variables"""
@@ -126,14 +132,12 @@ class Block:
             self.multipliers[free] = lam
         return g + J.T @ self.multipliers
 
-    def outputs(self, x, v, other, outputs):
-        """QNC's outputs for the block's new v: x, phi, jac_phi and jac_active, in QNC's units"""
+    def outputs(self, x, v, outputs):
+        """QNC's outputs for the block's new v: x and jac_active, in QNC's units"""
         x_new = np.array(x, dtype=float)
         x_new[self.idx] = self.D * np.asarray(v)
         c, J = self.local(v)
         outputs["x"] = x_new
-        outputs["phi"] = np.array(self.phi(v, other))
-        outputs["jac_phi"] = np.array(self.jac_phi_v(v, other)) / self.D
         outputs["jac_active"] = J[self.equality | (c >= -ACTIVE_TOL)]
 
 
@@ -153,9 +157,6 @@ class AeroBlock(Block):
         s = xp[STRUCT]
         return jnp.concatenate([s, jnp.reshape(weight_of(s), 1)])
 
-    def phi(self, v, other):
-        return coupling(wing_loads(v), other[num_cp_thickness:-1], other[-1], v[-1])
-
     def merit(self, v, other, y, mu):
         CD, aero_loads, _, _ = aero_model_trim(v[:num_cp_twist], v[num_cp_twist])   # one VLM solve for both
         c = coupling(aero_loads, other[num_cp_thickness:-1], other[-1], v[-1])
@@ -166,13 +167,10 @@ class AeroBlock(Block):
         return jnp.stack([lift - v[-1], CM])
 
     def solve(self, x, y, mu, data, outputs):
-        v, pi, other = self.sqp(x, y, mu, self.con, self.jac, cl=np.zeros(2), cu=np.zeros(2))
+        v, pi = self.sqp(x, y, mu, self.con, self.jac, cl=np.zeros(2), cu=np.zeros(2))
         # OpenSQP's Lagrangian is f - pi^T c, so w = -pi for the equalities hi = 0
         self.multipliers = -pi
-        CD, aero_loads, _, _ = aero_model_trim(v[:num_cp_twist], v[num_cp_twist])
-        self.outputs(x, v, other, outputs)
-        outputs["aero_loads"] = np.array(aero_loads)
-        outputs["CD"] = float(CD)
+        self.outputs(x, v, outputs)
 
 
 class StructBlock(Block):
@@ -197,11 +195,8 @@ class StructBlock(Block):
         a = xp[AERO]
         return jnp.concatenate([a, wing_loads(a)])
 
-    def phi(self, v, other):
-        return coupling(other[AERO.stop:], v[num_cp_thickness:], weight_of(v), other[WEIGHT])
-
     def merit(self, v, other, y, mu):
-        c = self.phi(v, other)
+        c = coupling(other[AERO.stop:], v[num_cp_thickness:], weight_of(v), other[WEIGHT])
         return jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2)   # the drag term is constant in this block
 
     def __init__(self):
@@ -220,34 +215,37 @@ class StructBlock(Block):
 
     def solve(self, x, y, mu, data, outputs):
         # OpenSQP gets the stress as its constraint (c <= 0) and the thickness limits as bounds
-        v, pi, other = self.sqp(x, y, mu, self.stress, self.jac_stress,
-                                cl=np.full(1, -np.inf), cu=np.zeros(1), xl=self.XL, xu=self.XU)
+        v, pi = self.sqp(x, y, mu, self.stress, self.jac_stress,
+                         cl=np.full(1, -np.inf), cu=np.zeros(1), xl=self.XL, xu=self.XU)
         # OpenSQP's Lagrangian is f - pi^T c with c = [v - xl, xu - v, -stress] >= 0, i.e. c = -gi, so z = pi
         self.multipliers = pi
-        _, weight = structures_model(v[num_cp_thickness:], v[:num_cp_thickness])
-        self.outputs(x, v, other, outputs)
-        outputs["weight"] = float(weight)
+        self.outputs(x, v, outputs)
 
 
 # QNC's x = scaler * physical x
 scaler = np.concatenate([AeroBlock.X_SCALER, StructBlock.X_SCALER]) if SCALED else np.ones(LOADS.stop)
 blocks = [AeroBlock(), StructBlock()]
 
-# evaluate both models once at the initial design to initialize the copies and the shared data
-CD_init, aero_loads_init, _, _ = aero_model_trim(twist_cp0, htail_rotation0)
+# phi and its Jacobian w.r.t. QNC's x = scaler * physical x
+phi_qnc = jax.jit(lambda x: phi(x / scaler))
+jac_phi_qnc = jax.jit(jax.jacfwd(lambda x: phi(x / scaler)))
+
+# evaluate both models once at the initial design to initialize the copies
+_, aero_loads_init, _, _ = aero_model_trim(twist_cp0, htail_rotation0)
 _, weight_init = structures_model(aero_loads_init, thickness_cp0)
 x0 = np.concatenate([twist_cp0, [htail_rotation0, float(weight_init)], thickness_cp0, np.array(aero_loads_init)])
 
 opt = QNC(subproblems=blocks,
           x0=scaler * x0,
+          phi=phi_qnc,
+          jac_phi=jac_phi_qnc,
           mu0=np.full(2 * num_nodes + 1, 10.0),
-          data0={"weight": float(weight_init), "aero_loads": np.array(aero_loads_init), "CD": float(CD_init)},
           max_mu=1e6, rho=1.2, tau=0.5, feas_tol=3e-4, opt_tol=1e-4, max_outer_iter=40, max_inner_iter=20)
 opt.solve()
 
 x = opt.x / scaler
 twist_cp, htail_rotation, thickness_cp = x[TWIST], x[ROTATION], x[THICKNESS]
-_, _, lift, CM = aero_model_trim(twist_cp, htail_rotation)
+CD, _, lift, CM = aero_model_trim(twist_cp, htail_rotation)
 max_sigma_mpa, weight = structures_model(x[LOADS], thickness_cp)
 print('Sweeps: ', len(opt.history["optimality"]), '  Final optimality: ', opt.history["optimality"][-1],
       '  Final feasibility: ', opt.history["feasibility"][-1])
@@ -263,7 +261,7 @@ x_history = np.array(opt.history["x"]) / scaler
 error = np.linalg.norm(np.hstack([x_history[:, TWIST], x_history[:, [ROTATION]], x_history[:, THICKNESS]])
                        - np.concatenate([solution['twist_cp'], [solution['htail_rotation']], solution['thickness_cp']]),
                        axis=1)
-print('CD: ', opt.data['CD'])
+print('CD: ', float(CD))
 print('CD (monolithic): ', float(solution['CD']))
 print('||x - x*||: ', error[-1])
 
