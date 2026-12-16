@@ -102,9 +102,9 @@ class QNC():
 
             rel = lambda a, b: np.linalg.norm(a) / max(np.linalg.norm(b), np.finfo(float).eps)
 
-            rho = max(rel(X - X0, dx0), rel(Y - Y0, dy0))    # did the predicted solution stay put?
+            prediction_change = max(rel(X - X0, dx0), rel(Y - Y0, dy0))  # did the predicted solution stay put?
 
-            ok = rho <= 0.5
+            ok = prediction_change <= 0.5
 
         newton, self._prev = ok, (X, Y, dx, dy)
         return (X, Y) if newton else (self.x, first_order_y)
