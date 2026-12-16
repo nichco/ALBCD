@@ -1,5 +1,5 @@
 import time
-from typing import Optional, Sequence, Callable
+from typing import Optional, Sequence
 import numpy as np
 from collections import defaultdict
 from scipy.linalg import block_diag
@@ -7,12 +7,11 @@ from scipy.optimize import SR1
 
 class QNC():
 
+    # phi must be additively separable by subproblem
 
     def __init__(self,
                  subproblems: Sequence,
                  x0: np.ndarray,
-                 phi: Callable,
-                 jac_phi: Callable,
                  mu0: Optional[np.ndarray] = None,
                  data0: Optional[dict] = None,
                  max_mu: float = 1e3,
@@ -28,37 +27,32 @@ class QNC():
                  num_hess_probes: int = 6):
 
         self.subproblems = subproblems
-        self.x = np.array(x0, dtype=float) # copy, so the caller's x0 is never modified
-        self.data = {} if data0 is None else dict(data0) # other quantities shared between subproblems; never holds x, y, mu or phi
+        self.x = np.array(x0, dtype=float)
+        self.data = {} if data0 is None else dict(data0)
         self.tf = None
 
         self.mu = np.asarray(mu0, dtype=float) # penalty parameter(s)
-        self.max_mu = max_mu
-        self.rho = rho
-        self.tau = tau
-        self.feas_tol = feas_tol
-        self.opt_tol = opt_tol
+        self.max_mu = max_mu # penalty parameter safeguard
+        self.rho = rho # penalty increase factor
+        self.tau = tau # penalty increase decision coefficient
+        self.feas_tol = feas_tol # AL tolerance on phi
+        self.opt_tol = opt_tol # KKT stationarity tolerance
         self.success = False
 
         self.max_outer_iter = max_outer_iter
         self.max_inner_iter = max_inner_iter
-        self.max_y = max_y
+        self.max_y = max_y # multiplier safeguard
         self.kappa = kappa
         self.verbose = verbose
-        self.y = np.zeros_like(self.mu) # Lagrange multipliers, one per coupling constraint
+        self.y = np.zeros_like(self.mu) # Lagrange multipliers
 
-        self.phi_fun = phi # coupling constraints function
-        self.jac_phi_fun = jac_phi # coupling constraints jacobian function
-        self.phi = None # coupling constraints at the current x, set after every BCD sweep
-        self.jac_active_blocks = [None] * len(subproblems)
+        self.phi = None
+        self.jac_phi_sp = [None] * len(subproblems)
+        self.jac_active_sp = [None] * len(subproblems)
 
         self.B = SR1() # the augmented Lagrangian Hessian approximation
         self.B.initialize(self.x.size, "hess")
-
-        # globalization setup
-        self.num_hess_probes = num_hess_probes
-
-        # new glob setup
+        self.num_hess_probes = num_hess_probes # globalization setup
         self._prev = None
 
         # history dictionary
@@ -116,10 +110,10 @@ class QNC():
 
     def _newton_step(self):
 
-        jac_phi = np.atleast_2d(np.asarray(self.jac_phi_fun(self.x), dtype=float))
+        jac_phi = np.hstack(self.jac_phi_sp) # exact for an additively separable phi (see above)
         grad = self._grad(self.x)
 
-        A = block_diag(*self.jac_active_blocks)
+        A = block_diag(*self.jac_active_sp)
         C = np.vstack([jac_phi, A])
         c = np.concatenate([self.phi, np.zeros(A.shape[0])])
 
@@ -183,15 +177,13 @@ class QNC():
                 subproblem.solve(self.x, self.y, self.mu, self.data, outputs)
 
                 self.x = outputs.pop("x")
-
-                self.jac_active_blocks[j] = np.atleast_2d(outputs.pop("jac_active"))
+                self.phi = np.asarray(outputs.pop("phi"), dtype=float).reshape(self.mu.shape) # phi at the new x
+                self.jac_phi_sp[j] = np.atleast_2d(outputs.pop("jac_phi"))
+                self.jac_active_sp[j] = np.atleast_2d(outputs.pop("jac_active"))
 
                 self.data.update(outputs)  # any other output is shared through data
 
                 self.history["x"].append(self.x.copy())
-
-            # phi at the end of the sweep; a wrong-sized phi fails the reshape
-            self.phi = np.asarray(self.phi_fun(self.x), dtype=float).reshape(self.mu.shape)
 
             optimality = np.linalg.norm(self._grad(self.x, refit=True), ord=np.inf)
             self.history["optimality"].append(optimality)
@@ -233,14 +225,10 @@ class QNC():
                 self.success = True
                 break
 
-            x_new, y_new = self._globalize()
-
-            # full primal-dual update
-            self.x = x_new
-            self.y = y_new
+            # full primal-dual Newton update (or dual first-order fallback...)
+            self.x, self.y = self._globalize()
 
             self.history["x"].append(self.x.copy())
-
 
             self.mu = self._update_mu(self.mu, self.phi, phi_old)
             phi_old = self.phi
@@ -309,12 +297,9 @@ if __name__ == "__main__":
 
             # coupling constraint and its jacobian w.r.t. this block's variables (x1, s) at the new x
             v_new = jnp.asarray(v_new)
-            # phi = self.phi(v_new, other)
-            # jac_phi = jax.jacfwd(self.phi)(v_new, other)
-
             outputs["x"] = x_new
-            # outputs["phi"] = np.asarray(phi)
-            # outputs["jac_phi"] = np.asarray(jac_phi)
+            outputs["phi"] = np.asarray(self.phi(v_new, other))
+            outputs["jac_phi"] = np.asarray(jax.jacfwd(self.phi)(v_new, other))
             # local inequality constraints gi <= 0: one per finite bound, all of them every time
             # (no active set). Lower bounds gi_k = xl_k - v_k (jacobian row -e_k) first, then upper
             # bounds gi_k = v_k - xu_k (row e_k); gi_fn() in __main__ uses the same order.
@@ -396,12 +381,9 @@ if __name__ == "__main__":
 
             # coupling constraint and its jacobian w.r.t. this block's variable (x2) at the new x
             v_new = jnp.asarray(v_new)
-            phi = self.phi(v_new, other)
-            jac_phi = jax.jacfwd(self.phi)(v_new, other)
-
             outputs["x"] = x_new
-            # outputs["phi"] = np.asarray(phi)
-            # outputs["jac_phi"] = np.asarray(jac_phi)
+            outputs["phi"] = np.asarray(self.phi(v_new, other))
+            outputs["jac_phi"] = np.asarray(jax.jacfwd(self.phi)(v_new, other))
             outputs["jac_active"] = np.zeros((0, v_new.size)) # no local constraints
 
         def phi(self, v, other):
@@ -425,23 +407,13 @@ if __name__ == "__main__":
             # return grad_L_mu + jac_gi.T @ self.z + jac_hi.T @ w
             return grad_L_mu # no local constraints
 
-    def phi(x):
-        """coupling constraint in the full variable space x = [x1, s, x2]"""
-        x1, s, x2 = x[0], x[1], x[2]
-        return jnp.atleast_1d(-1 * (x1**2 + x2**2) + 0.5**2 + s)
-
-    phi_jit = jax.jit(phi)
-    jac_phi_jit = jax.jit(jax.jacfwd(phi))
-
-        
+    # phi = 0.25 + s - x1^2 - x2^2 = (0.25 + s - x1^2) + (-x2^2) is additively separable by block, as QNC requires
 
     v_init = np.array([-0.5, 0.0, 1.0])
 
     opt = QNC(subproblems=[Subproblem1(), # owns x1 and s
                             Subproblem2()], # owns x2
                 x0=np.array(v_init),
-                phi=phi_jit,
-                jac_phi=jac_phi_jit,
                 mu0=np.array([1.0]),
                 max_mu=1e3,
                 rho=1.2,

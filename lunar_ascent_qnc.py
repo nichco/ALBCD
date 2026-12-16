@@ -57,7 +57,8 @@ def gi(v):
 
 
 def phi(x):
-    """Coupling constraints (= 0)."""
+    """Coupling constraints (= 0): arc j's end state and dt minus arc j + 1's initial state and dt. Additively
+    separable by arc, as QNC needs: d phi / d v_j depends on v_j alone (the v_{j+1} terms are linear)."""
     v = x.reshape(N, nv)
     return jnp.concatenate([jnp.append(states(v[j])[-1] - v[j + 1, :4], v[j, 4] - v[j + 1, 4])
                             for j in range(N - 1)])
@@ -79,6 +80,7 @@ class Arc:
         self.grad_merit_fun = jax.jit(jax.grad(merit_fun))
         self.psi = jax.jit(lambda v: psi(v, i))
         self.jac_psi = jax.jit(jax.jacfwd(lambda v: psi(v, i)))
+        self.phi, self.jac_phi = jax.jit(phi_v), jax.jit(jax.jacfwd(phi_v))
         self.jac_gi = np.vstack([-np.eye(nv)[lb], np.eye(nv)[ub]])  # constant: the bounds are linear
 
     def solve(self, x, y, mu, data, outputs):
@@ -103,6 +105,8 @@ class Arc:
 
         active = np.asarray(gi(v)) >= -1e-8  # active bounds; psi = 0 is always active
         outputs["x"] = np.asarray(x.at[self.idx].set(v))
+        outputs["phi"] = np.asarray(self.phi(v, x))  # the full phi at the new x
+        outputs["jac_phi"] = np.asarray(self.jac_phi(v, x))  # (n_phi, nv), this arc's columns
         outputs["jac_active"] = np.vstack([self.jac_gi[active], np.asarray(self.jac_psi(v))])  # (n_active, nv)
 
     def residual(self, x, y, mu, data, refit=False):
@@ -131,11 +135,8 @@ for k in range(s):
 x0 = np.concatenate([np.concatenate([X0[i * m], [dt0], np.ravel(Xdot0[i * m:(i + 1) * m]), beta0[i * m:(i + 1) * m]])
                      for i in range(N)])
 
-phi_jit = jax.jit(phi)
 opt = QNC(subproblems=[Arc(i) for i in range(N)],
           x0=x0,
-          phi=phi_jit,                          # coupling constraints and their jacobian in the full x
-          jac_phi=jax.jit(jax.jacfwd(phi)),
           mu0=np.full(5 * (N - 1), 10.0),
           max_mu=1e2,
           rho=1,#1.5, # mu stays constant for now
@@ -187,6 +188,7 @@ def plot_trajectory(ax, x):
 # convergence gif: the trajectory at each recorded iterate (subproblem solves and Newton steps,
 # at most 200 frames) over the monolithic solution in gray
 iterates = np.array(opt.history["x"])
+phi_jit = jax.jit(phi)
 fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
 
 
