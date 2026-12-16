@@ -178,7 +178,7 @@ def plot_trajectory(ax, x):
         X = np.asarray(states(jnp.asarray(vi)))
         ax[0].plot(X[:, 0] * R_nm, (X[:, 1] - 1) * R_nm, "o-", ms=4, label=f"Arc {i}")
         ax[1].plot((t[i] + vi[4] * (np.arange(m) + .5)) / t[-1], np.rad2deg(unpack(vi)[3]), "o-", ms=4)
-    ax[0].axhline(120, color="k", ls="--", lw=1)
+    # ax[0].axhline(120, color="k", ls="--", lw=1)
     ax[0].set(xlabel="Downrange (nm)", ylabel="Altitude (nm)")
     ax[0].legend(loc="lower right")
     ax[1].set(xlabel="time / $t_f$", ylabel=r"Thrust angle $\beta$ (deg)")
@@ -193,12 +193,13 @@ fig, ax = plt.subplots(1, 2, figsize=(10, 3.8))
 def draw(k):
     for a_ in ax: a_.clear()
 
-    ax[0].plot(*(np.concatenate([np.asarray(states(jnp.asarray(v)))[:, :2] for v in x_star.reshape(N, nv)]) * R_nm - [0, R_nm]).T, color="0.8", lw=6)
+    ax[0].plot(*(np.concatenate([np.asarray(states(jnp.asarray(v)))[:, :2] for v in x_star.reshape(N, nv)]) * R_nm - [0, R_nm]).T,
+               color="0.8", lw=6, label="solution")
     ax[1].plot((np.arange(s) + .5) / s, np.rad2deg(x_star.reshape(N, nv)[:, -m:].ravel()), color="0.8", lw=6)
     
     plot_trajectory(ax, iterates[k])
     
-    ax[0].set(xlim=(-10, 250), ylim=(-10, 150))
+    ax[0].set(xlim=(-10, 240), ylim=(-10, 150))
     ax[1].set(xlim=(0, 1), ylim=(-90, 90))
     fig.suptitle(f"Iterate {k} of {len(iterates) - 1}, "
                  f"max|phi| = {np.max(np.abs(np.asarray(phi_jit(jnp.asarray(iterates[k]))))):.1e}")
