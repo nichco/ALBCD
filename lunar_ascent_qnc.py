@@ -135,6 +135,8 @@ for k in range(s):
 x0 = np.concatenate([np.concatenate([X0[i * m], [dt0], np.ravel(Xdot0[i * m:(i + 1) * m]), beta0[i * m:(i + 1) * m]])
                      for i in range(N)])
 
+scale = np.tile(np.r_[np.ones(4), 0.02, np.ones(5 * m)], N)   # dt ~ 0.02, everything else ~ 1
+
 opt = QNC(subproblems=[Arc(i) for i in range(N)],
           x0=x0,
           mu0=np.full(5 * (N - 1), 10.0),
@@ -145,7 +147,8 @@ opt = QNC(subproblems=[Arc(i) for i in range(N)],
           opt_tol=1e-7,
           max_outer_iter=200,
           max_inner_iter=10,#100, # ADMM?
-          kappa=100,)
+          kappa=100,
+          scale=scale,)
 opt.solve()
 
 v = opt.x.reshape(N, nv)

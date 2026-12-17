@@ -24,7 +24,8 @@ class QNC():
                  max_y: float = 1e6,
                  kappa: float = 10.0,
                  verbose: bool = True,
-                 num_hess_probes: int = 6):
+                 num_hess_probes: int = 6,
+                 scale=1,):
 
         self.subproblems = subproblems
         self.x = np.array(x0, dtype=float)
@@ -55,30 +56,28 @@ class QNC():
         self.num_hess_probes = num_hess_probes # globalization setup
         self._prev = None
 
+        self.scale = np.broadcast_to(scale, x0.shape).astype(float)
+        self.x = self.x / self.scale
+
         # history dictionary
         self.history = defaultdict(list)
-        self.history["x"].append(self.x.copy())
+        # self.history["x"].append(self.x.copy())
+        self.history["x"].append(self.x * self.scale)
         # self.history["mu"].append(self.mu.copy())
         # self.history["y"].append(self.y.copy())
 
     def _log(self, msg: str) -> None:
         if self.verbose: print(msg)
 
-    def _update_mu(self, mu, phi_new, phi_old) -> np.ndarray:
-        # increase the penalty parameter of each scalar constraint if
-        # it is infeasible and its feasibility is not decreasing fast enough.
-        
-        grow = np.abs(phi_new) > np.maximum(self.tau * np.abs(phi_old), self.feas_tol)
-        mu_new = np.where(grow, self.rho * mu, mu)
-
-        return np.minimum(mu_new, self.max_mu)
+    def _update_mu(self, mu, phi, phi_old) -> np.ndarray:
+        grow = np.abs(phi) > np.maximum(
+            self.tau * np.abs(phi_old), self.feas_tol
+        )
+        return np.minimum(mu * np.where(grow, self.rho, 1.0),
+                        self.max_mu)
 
     def _update_y(self, y, mu, phi) -> np.ndarray:
-
-        y_new = y + mu * phi
-        y_new = np.clip(y_new, -self.max_y, self.max_y)
-
-        return y_new
+        return np.clip(y + mu * phi, -self.max_y, self.max_y)
 
     def _globalize(self):
 
@@ -119,7 +118,7 @@ class QNC():
 
         nx, nc, nphi = self.x.size, c.size, len(self.phi)
 
-        # H = B + mu J'J: the penalty's Gauss-Newton term is exact, SR1 learns the rest
+        # H = B + mu J'J: the penalty term is exact, SR1 learns the rest
         gn = jac_phi.T @ (self.mu[:, None] * jac_phi)
         
         def _step():
@@ -150,9 +149,8 @@ class QNC():
 
         x_new = self.x + dx
         y_new = self.y + dy
-        y_new = np.clip(y_new, -self.max_y, self.max_y)
+        y_new = np.clip(y_new, -self.max_y, self.max_y) # safeguard the multipliers
 
-        # return dx, dy
         return x_new, y_new
 
     def _grad(self, x, refit=False):
@@ -163,7 +161,8 @@ class QNC():
         grad = np.zeros_like(x)
 
         for sp in self.subproblems:
-            grad[sp.idx] = sp.residual(x, self.y, self.mu, self.data, refit=refit)
+            # grad[sp.idx] = sp.residual(x, self.y, self.mu, self.data, refit=refit)
+            grad[sp.idx] = self.scale[sp.idx] * sp.residual(x * self.scale, self.y, self.mu, self.data, refit=refit)
     
         return grad
 
@@ -174,16 +173,21 @@ class QNC():
             for j, subproblem in enumerate(self.subproblems):
 
                 outputs = {}
-                subproblem.solve(self.x, self.y, self.mu, self.data, outputs)
+                # subproblem.solve(self.x, self.y, self.mu, self.data, outputs)
+                subproblem.solve(self.x * self.scale, self.y, self.mu, self.data, outputs)
 
-                self.x = outputs.pop("x")
+                # self.x = outputs.pop("x")
+                self.x = outputs.pop("x") / self.scale
                 self.phi = np.asarray(outputs.pop("phi"), dtype=float).reshape(self.mu.shape) # phi at the new x
-                self.jac_phi_sp[j] = np.atleast_2d(outputs.pop("jac_phi"))
-                self.jac_active_sp[j] = np.atleast_2d(outputs.pop("jac_active"))
+                # self.jac_phi_sp[j] = np.atleast_2d(outputs.pop("jac_phi"))
+                # self.jac_active_sp[j] = np.atleast_2d(outputs.pop("jac_active"))
+                self.jac_phi_sp[j] = np.atleast_2d(outputs.pop("jac_phi")) * self.scale[subproblem.idx]
+                self.jac_active_sp[j] = np.atleast_2d(outputs.pop("jac_active")) * self.scale[subproblem.idx]
 
                 self.data.update(outputs)  # any other output is shared through data
 
-                self.history["x"].append(self.x.copy())
+                # self.history["x"].append(self.x.copy())
+                self.history["x"].append(self.x * self.scale)
 
             optimality = np.linalg.norm(self._grad(self.x, refit=True), ord=np.inf)
             self.history["optimality"].append(optimality)
@@ -210,29 +214,23 @@ class QNC():
         opt_tol = self.opt_tol
 
         phi_old = np.full_like(self.mu, np.inf)
-                
-        k = 0
-        while k < self.max_outer_iter:
-            k += 1
-        
+
+        for _ in range(self.max_outer_iter):
             optimality = self._block_coordinate_descent(opt_tol)
-        
             feas = np.max(np.abs(self.phi))
-        
-            # the inner tolerance can be looser than opt_tol, so stop only once the iterate is
-            # both feasible and optimal to the final tolerance; otherwise keep iterating
+
             if feas <= feas_tol and optimality <= opt_tol:
                 self.success = True
                 break
 
-            # full primal-dual Newton update (or dual first-order fallback...)
-            self.x, self.y = self._globalize()
-
-            self.history["x"].append(self.x.copy())
+            self.x, self.y = self._globalize() # full primal-dual Newton update (or dual first-order fallback...)
+            # self.history["x"].append(self.x.copy())
+            self.history["x"].append(self.x * self.scale)
 
             self.mu = self._update_mu(self.mu, self.phi, phi_old)
             phi_old = self.phi
 
+        self.x = self.x * self.scale # back to the original variables
         self.tf = time.perf_counter() - t0
         self._log(f"{'converged' if self.success else 'failed'} ({self.tf:.2f} s)")
 
