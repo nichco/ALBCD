@@ -1,17 +1,17 @@
 """examples/jax/ranger2/ranger.py solved with my2.QNC instead of ALBCD.
 
-The problem, the blocks and the solver settings are ranger.py's: an aero block owns [twist_cp, htail_rotation,
-weight_copy] and minimizes the drag of the trimmed wing + htail, a struct block owns [thickness_cp, aero_loads_copy]
-and sizes the tube spar, and the coupling constraints phi match the wing loads and the weight between them.
+The problem, the subproblems and the solver settings are ranger.py's: an aero subproblem owns [twist_cp,
+htail_rotation, weight_copy] and minimizes the drag of the trimmed wing + htail, a struct subproblem owns
+[thickness_cp, aero_loads_copy] and sizes the tube spar, and the coupling constraints phi match the wing loads and the
+weight between them.
 
-QNC works in physical units (SCALED = False), so the optimality it reports and stops on is the inf-norm of the same
-physical Lagrangian gradient ranger.py's ALBCD uses, and the tolerances mean the same thing. With SCALED = True it
-works in the variables x = X_SCALER * v that OpenSQP sees inside each block instead; the optimality is then the scaled
-gradient, which weights the weight copy 1e3x and the load copies 1e2x, so the same opt_tol is far stricter. Either
-way OpenSQP gets X_SCALER inside each block, and the local constraints in QNC's Newton step are scaled by C_SCALER.
+The subproblems work in physical units. QNC's scale is 1 / X_SCALER, the typical size of each variable that OpenSQP also
+uses inside each subproblem, so QNC's Newton step and the optimality it reports and stops on are in the scaled variables
+x / scale: the optimality weights the weight copy 1e3x and the load copies 1e2x relative to the physical gradient
+ranger.py's ALBCD uses. The local constraints in QNC's Newton step are scaled by C_SCALER.
 
-Each block returns the full phi at its new x and the Jacobian of phi w.r.t. its own variables. It computes the
-quantities it takes from the other block (the weight for aero, the loads for struct) from x itself, so nothing is
+Each subproblem returns the full phi at its new x and the Jacobian of phi w.r.t. its own variables. It computes the
+quantities it takes from the other subproblem (the weight for aero, the loads for struct) from x itself, so nothing is
 shared through QNC's data.
 """
 import os
@@ -39,8 +39,8 @@ from models import (aero_model_trim, solve_aero_trim, structures_model, twist_cp
                     sigma_yield_mpa, y, y_elem, q, thickness_max)
 from ranger_geometry_parameterization import twist_ffd, htail_pitch
 
-# x = [twist_cp, htail_rotation, weight_copy | thickness_cp, aero_loads_copy] (physical units), the aero block's
-# variables then the struct block's. aero_loads_copy is [drag_0..drag_{num_nodes-1}, lift_0..lift_{num_nodes-1}].
+# x = [twist_cp, htail_rotation, weight_copy | thickness_cp, aero_loads_copy] (physical units), the aero subproblem's
+# variables then the struct subproblem's. aero_loads_copy is [drag_0..drag_{num_nodes-1}, lift_0..lift_{num_nodes-1}].
 TWIST = slice(0, num_cp_twist)
 ROTATION = num_cp_twist
 WEIGHT = ROTATION + 1
@@ -49,14 +49,13 @@ LOADS = slice(THICKNESS.stop, THICKNESS.stop + 2 * num_nodes)
 AERO = slice(0, THICKNESS.start)
 STRUCT = slice(THICKNESS.start, LOADS.stop)
 
-SCALED = False      # QNC's x in OpenSQP's scaled variables (True) or physical units (False)
 ACTIVE_TOL = 1e-6   # a scaled local inequality gi >= -ACTIVE_TOL is active (1e-8 m on the thickness bounds)
 
 
 def coupling(aero_loads, aero_loads_copy, weight, weight_copy):
-    """the scaled drag and lift residual at each node, then the weight residual. Additively separable by block, as
+    """the scaled drag and lift residual at each node, then the weight residual. Additively separable by subproblem, as
     QNC needs: aero_loads and weight_copy depend on the aero variables only, aero_loads_copy and weight on the struct
-    variables only, so each block's jacobian of phi depends on its own variables alone."""
+    variables only, so each subproblem's jacobian of phi depends on its own variables alone."""
     return jnp.concatenate([1e-3 * (aero_loads - aero_loads_copy), 1e-4 * jnp.reshape(weight - weight_copy, 1)])
 
 
@@ -72,33 +71,34 @@ def weight_of(s):
     return structures_model(s[num_cp_thickness:], s[:num_cp_thickness])[1]
 
 
-class Block:
+class Subproblem:
     """
-    One block of x, in QNC's interface: solve() runs OpenSQP on the block's augmented Lagrangian merit function and
-    returns its new variables, phi, and the Jacobians of phi (its own columns) and of the active local constraints;
-    residual() is the gradient of the block's Lagrangian L_mu + w^T hi + z^T gi w.r.t. QNC's x[idx] at any x.
+    One subproblem, owning the slice idx of x, in QNC's interface: solve() runs OpenSQP on the subproblem's augmented
+    Lagrangian merit function and returns its new variables, phi, and the Jacobians of phi (its own columns) and of the
+    active local constraints; residual() is the gradient of the subproblem's Lagrangian L_mu + w^T hi + z^T gi w.r.t.
+    x[idx] at any x.
 
-    Subclasses define idx (the block's slice of x), X_SCALER, C_SCALER, other(x) (what the merit function takes from
-    the rest of x), phi(v, other), merit(v, other, y, mu) and local_constraints(v) (hi = 0, or gi <= 0 for the struct
-    block), all in physical units. Local multipliers w and z are those of the constraints scaled by C_SCALER.
+    Subclasses define idx (the subproblem's slice of x), X_SCALER, C_SCALER, other(x) (what the merit function takes
+    from the rest of x), phi(v, other), merit(v, other, y, mu) and local_constraints(v) (hi = 0, or gi <= 0 for the
+    struct subproblem), all in physical units. Local multipliers w and z are those of the constraints scaled by
+    C_SCALER.
     """
 
     def __init__(self):
-        self.D = scaler[self.idx]   # QNC's x[idx] = D * v
         self.merit_jit = jax.jit(self.merit)
         self.grad_merit = jax.jit(jax.grad(self.merit))
         self.con, self.jac = jax.jit(self.local_constraints), jax.jit(jax.jacrev(self.local_constraints))
         self.jac_phi_v = jax.jit(jax.jacfwd(self.phi))
 
-    def unscale(self, x):
-        """physical v and other from QNC's x"""
-        xp = np.asarray(x, dtype=float) / scaler
-        return jnp.asarray(xp[self.idx]), self.other(jnp.asarray(xp))
+    def split(self, x):
+        """the subproblem's variables v and its other from x"""
+        x = jnp.asarray(x, dtype=float)
+        return x[self.idx], self.other(x)
 
     def sqp(self, x, y, mu, con, jac, **bounds):
-        """OpenSQP on the block's merit function from x's values, subject to con(v) (with cl, cu) and the bounds
-        xl, xu in **bounds; the block's new physical v, OpenSQP's pi and the block's other."""
-        v0, other = self.unscale(x)
+        """OpenSQP on the subproblem's merit function from x's values, subject to con(v) (with cl, cu) and the bounds
+        xl, xu in **bounds; the subproblem's new physical v, OpenSQP's pi and the subproblem's other."""
+        v0, other = self.split(x)
         y, mu = jnp.asarray(y), jnp.asarray(mu)
         # jnp.asarray: modopt passes numpy arrays, which jax.jit would compile for separately
         prob = mo.ProblemLite(x0=np.asarray(v0),
@@ -114,12 +114,12 @@ class Block:
         return jnp.asarray(optimizer.results['x'] / self.X_SCALER), np.asarray(optimizer.results['pi']), other
 
     def local(self, v):
-        """the scaled local constraints at v and their Jacobian w.r.t. the scaled variables"""
-        return self.C * np.array(self.con(v)), self.C[:, None] * np.array(self.jac(v)) / self.D
+        """the local constraints at v, scaled by C, and their Jacobian w.r.t. v"""
+        return self.C * np.array(self.con(v)), self.C[:, None] * np.array(self.jac(v))
 
     def residual(self, x, y, mu, data, refit=False):
-        v, other = self.unscale(x)
-        g = np.array(self.grad_merit(v, other, jnp.asarray(y), jnp.asarray(mu))) / self.D
+        v, other = self.split(x)
+        g = np.array(self.grad_merit(v, other, jnp.asarray(y), jnp.asarray(mu)))
         c, J = self.local(v)
         if refit:   # the multipliers minimizing the residual at x: w free, z >= 0 on the active gi, 0 elsewhere
             free = self.equality | (c >= -ACTIVE_TOL)
@@ -130,17 +130,17 @@ class Block:
         return g + J.T @ self.multipliers
 
     def outputs(self, x, v, other, outputs):
-        """QNC's outputs for the block's new v: x, phi, jac_phi (this block's columns) and jac_active, in QNC's units"""
+        """QNC's outputs for the subproblem's new v: x, phi, jac_phi (this subproblem's columns) and jac_active"""
         x_new = np.array(x, dtype=float)
-        x_new[self.idx] = self.D * np.asarray(v)
+        x_new[self.idx] = np.asarray(v)
         c, J = self.local(v)
         outputs["x"] = x_new
-        outputs["phi"] = np.array(self.phi(v, other))   # other is unchanged by this block's solve: phi at the new x
-        outputs["jac_phi"] = np.array(self.jac_phi_v(v, other)) / self.D
+        outputs["phi"] = np.array(self.phi(v, other))   # other is unchanged by this solve: phi at the new x
+        outputs["jac_phi"] = np.array(self.jac_phi_v(v, other))
         outputs["jac_active"] = J[self.equality | (c >= -ACTIVE_TOL)]
 
 
-class AeroBlock(Block):
+class AeroSubproblem(Subproblem):
     """Owns [twist_cp, htail_rotation, weight_copy]: minimizes the drag of the wing + htail subject to
     total lift = weight_copy and zero pitching moment (trim)."""
 
@@ -175,7 +175,7 @@ class AeroBlock(Block):
         self.outputs(x, v, other, outputs)
 
 
-class StructBlock(Block):
+class StructSubproblem(Subproblem):
     """Owns [thickness_cp, aero_loads_copy]: sizes the spar for stress and minimum gauge.
 
     Its local inequalities gi <= 0 are, in OpenSQP's order of pi, the thickness lower bounds, the upper bounds,
@@ -202,7 +202,7 @@ class StructBlock(Block):
 
     def merit(self, v, other, y, mu):
         c = self.phi(v, other)
-        return jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2)   # the drag term is constant in this block
+        return jnp.sum(y * c) + 0.5 * jnp.sum(mu * c**2)   # the drag term is constant in this subproblem
 
     def __init__(self):
         super().__init__()
@@ -227,22 +227,30 @@ class StructBlock(Block):
         self.outputs(x, v, other, outputs)
 
 
-# QNC's x = scaler * physical x
-scaler = np.concatenate([AeroBlock.X_SCALER, StructBlock.X_SCALER]) if SCALED else np.ones(LOADS.stop)
-blocks = [AeroBlock(), StructBlock()]
+subproblems = [AeroSubproblem(), StructSubproblem()]
 
 # evaluate both models once at the initial design to initialize the copies
 _, aero_loads_init, _, _ = aero_model_trim(twist_cp0, htail_rotation0)
 _, weight_init = structures_model(aero_loads_init, thickness_cp0)
 x0 = np.concatenate([twist_cp0, [htail_rotation0, float(weight_init)], thickness_cp0, np.array(aero_loads_init)])
 
-opt = QNC(subproblems=blocks,
-          x0=scaler * x0,
+# the typical size of each variable, the same scaling OpenSQP uses inside each subproblem: QNC works in x / scale
+scale = 1.0 / np.concatenate([AeroSubproblem.X_SCALER, StructSubproblem.X_SCALER])
+
+opt = QNC(subproblems=subproblems,
+          x0=x0,
           mu0=np.full(2 * num_nodes + 1, 10.0),
-          max_mu=1e6, rho=1.2, tau=0.5, feas_tol=3e-4, opt_tol=1e-4, max_outer_iter=40, max_inner_iter=20)
+          max_mu=1e6, 
+          rho=1.2, 
+          tau=0.5, 
+          feas_tol=1e-5, 
+          opt_tol=1e-5, 
+          max_outer_iter=40, 
+          max_inner_iter=20,
+          scale=scale,)
 opt.solve()
 
-x = opt.x / scaler
+x = opt.x
 twist_cp, htail_rotation, thickness_cp = x[TWIST], x[ROTATION], x[THICKNESS]
 CD, _, lift, CM = aero_model_trim(twist_cp, htail_rotation)
 max_sigma_mpa, weight = structures_model(x[LOADS], thickness_cp)
@@ -254,9 +262,9 @@ print('Lift (N): ', float(lift), '  Weight (N): ', float(weight))
 print('Htail rotation (deg): ', float(np.degrees(htail_rotation)), '  CM: ', float(CM))
 
 # compare with the monolithic solution (the same problem solved with one SLSQP): ||x - x*|| in
-# [twist_cp, htail_rotation, thickness_cp] after every block solve and Newton step, and for x0
+# [twist_cp, htail_rotation, thickness_cp] after every subproblem solve and Newton step, and for x0
 solution = np.load(os.path.join(RANGER2, 'monolithic_solution.npz'))
-x_history = np.array(opt.history["x"]) / scaler
+x_history = np.array(opt.history["x"])
 error = np.linalg.norm(np.hstack([x_history[:, TWIST], x_history[:, [ROTATION]], x_history[:, THICKNESS]])
                        - np.concatenate([solution['twist_cp'], [solution['htail_rotation']], solution['thickness_cp']]),
                        axis=1)
@@ -277,7 +285,7 @@ ax2.set_xlabel('Spanwise location (m)')
 ax2.set_ylabel('Spar wall thickness (mm)')
 plt.tight_layout()
 
-# optimality and feasibility after every sweep, and the design error after every block solve and Newton step
+# optimality and feasibility after every sweep, and the design error after every subproblem solve and Newton step
 iterations = np.arange(1, len(opt.history["feasibility"]) + 1)
 fig, axs = plt.subplots(1, 3, figsize=(8, 2.5))
 axs[0].semilogy(iterations, opt.history["optimality"], color='tab:blue', linewidth=2)

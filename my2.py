@@ -11,57 +11,54 @@ class QNC():
 
     def __init__(self,
                  subproblems: Sequence,
-                 x0: np.ndarray,
-                 mu0: Optional[np.ndarray] = None,
-                 data0: Optional[dict] = None,
-                 max_mu: float = 1e3,
-                 rho: float = 1.2,
-                 tau: float = 0.5,
-                 feas_tol: float = 1e-3,
-                 opt_tol: float = 1e-4,
-                 max_outer_iter: int = 100,
-                 max_inner_iter: int = 10,
-                 max_y: float = 1e6,
-                 kappa: float = 10.0,
-                 verbose: bool = True,
-                 num_hess_probes: int = 6,
-                 scale=1,):
+                 x0: np.ndarray,                         # initial guess for the full variable vector x
+                 mu0: np.ndarray = 10,                   # initial penalty parameter(s) for phi
+                 data0: Optional[dict] = None,           # initial data dictionary for the subproblems
+                 max_mu: float = 1e3,                    # penalty parameter safeguard
+                 rho: float = 1.2,                       # penalty increase factor
+                 tau: float = 0.5,                       # penalty increase decision coefficient
+                 feas_tol: float = 1e-4,                 # AL tolerance on phi
+                 opt_tol: float = 1e-4,                  # KKT stationarity tolerance
+                 max_outer_iter: int = 100,              # limits outer loop iterations
+                 max_inner_iter: int = 10,               # tlimits inner loop iterations
+                 max_y: float = 1e6,                     # safeguard the multipliers
+                 kappa: float = 10.0,                    # how fast the inner loop tolerance tightens (large kappa makes early inner loops looser)
+                 verbose: bool = True,                   # print intermediate results
+                 num_hess_probes: int = 6,               # Hessian approx. probes (more is better, but also expensive)
+                 scale=1,                                # important for the Newton step, Hessian approx., globalization, and opt. tol.
+                 ):
 
         self.subproblems = subproblems
         self.x = np.array(x0, dtype=float)
         self.data = {} if data0 is None else dict(data0)
-        self.tf = None
-
-        self.mu = np.asarray(mu0, dtype=float) # penalty parameter(s)
-        self.max_mu = max_mu # penalty parameter safeguard
-        self.rho = rho # penalty increase factor
-        self.tau = tau # penalty increase decision coefficient
-        self.feas_tol = feas_tol # AL tolerance on phi
-        self.opt_tol = opt_tol # KKT stationarity tolerance
-        self.success = False
-
+        self.mu = np.asarray(mu0, dtype=float)
+        self.max_mu = max_mu
+        self.rho = rho
+        self.tau = tau
+        self.feas_tol = feas_tol
+        self.opt_tol = opt_tol
         self.max_outer_iter = max_outer_iter
         self.max_inner_iter = max_inner_iter
-        self.max_y = max_y # multiplier safeguard
+        self.max_y = max_y
         self.kappa = kappa
         self.verbose = verbose
-        self.y = np.zeros_like(self.mu) # Lagrange multipliers
 
+        self.tf = None
+        self.success = False
+        self.y = np.zeros_like(self.mu) # Lagrange multipliers
         self.phi = None
-        self.jac_phi_sp = [None] * len(subproblems)
-        self.jac_active_sp = [None] * len(subproblems)
+        self.jac_phi_sp = [None] * len(subproblems) # list of jac_phi_i components for each subproblem
+        self.jac_active_sp = [None] * len(subproblems) # list of jac_active_i components for each subproblem (active constraints only)
 
         self.B = SR1() # the augmented Lagrangian Hessian approximation
         self.B.initialize(self.x.size, "hess")
-        self.num_hess_probes = num_hess_probes # globalization setup
-        self._prev = None
+        self.num_hess_probes = num_hess_probes
+        self._prev = None # prior Newton step information for globalization
 
         self.scale = np.broadcast_to(scale, x0.shape).astype(float)
-        self.x = self.x / self.scale
+        self.x = self.x / self.scale # scale the variables
 
-        # history dictionary
-        self.history = defaultdict(list)
-        # self.history["x"].append(self.x.copy())
+        self.history = defaultdict(list) # history dictionary
         self.history["x"].append(self.x * self.scale)
         # self.history["mu"].append(self.mu.copy())
         # self.history["y"].append(self.y.copy())
@@ -73,8 +70,7 @@ class QNC():
         grow = np.abs(phi) > np.maximum(
             self.tau * np.abs(phi_old), self.feas_tol
         )
-        return np.minimum(mu * np.where(grow, self.rho, 1.0),
-                        self.max_mu)
+        return np.minimum(mu * np.where(grow, self.rho, 1.0), self.max_mu)
 
     def _update_y(self, y, mu, phi) -> np.ndarray:
         return np.clip(y + mu * phi, -self.max_y, self.max_y)
