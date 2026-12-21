@@ -89,6 +89,7 @@ class Subproblem:
         self.grad_merit = jax.jit(jax.grad(self.merit))
         self.con, self.jac = jax.jit(self.local_constraints), jax.jit(jax.jacrev(self.local_constraints))
         self.jac_phi_v = jax.jit(jax.jacfwd(self.phi))
+        self.B = None   # OpenSQP's BFGS matrix (in its scaled variables) from the last solve, warm-starts the next one
 
     def split(self, x):
         """the subproblem's variables v and its other from x"""
@@ -108,8 +109,12 @@ class Subproblem:
                               jac=lambda v: np.array(jac(jnp.asarray(v))),
                               x_scaler=self.X_SCALER, c_scaler=self.C_SCALER, **bounds)
         # opt_tol 1e-8: tighter tolerances are out of reach for some solves, which then run to maxiter
-        optimizer = mo.OpenSQP(prob, maxiter=50, opt_tol=1e-8, feas_tol=1e-9, turn_off_outputs=True)
+        # warm start: the option seeds BFGS's first update, B_k the first QP (it starts as the identity)
+        optimizer = mo.OpenSQP(prob, maxiter=50, opt_tol=1e-8, feas_tol=1e-9, turn_off_outputs=True,
+                               bfgs_init_lag_hess=self.B)
+        if self.B is not None: optimizer.QN.B_k = self.B
         optimizer.solve()
+        self.B = optimizer.QN.B_k
         # OpenSQP's x is in its scaled variables, and its pi are those of the constraints scaled by C_SCALER
         return jnp.asarray(optimizer.results['x'] / self.X_SCALER), np.asarray(optimizer.results['pi']), other
 

@@ -82,6 +82,7 @@ class Arc:
         self.jac_psi = jax.jit(jax.jacfwd(lambda v: psi(v, i)))
         self.phi, self.jac_phi = jax.jit(phi_v), jax.jit(jax.jacfwd(phi_v))
         self.jac_gi = np.vstack([-np.eye(nv)[lb], np.eye(nv)[ub]])  # constant: the bounds are linear
+        self.B = None  # OpenSQP's BFGS matrix from the last solve, warm-starts the next one
 
     def solve(self, x, y, mu, data, outputs):
         """min_v L_mu(v)  s.t.  psi(v) = 0,  gi(v) <= 0."""
@@ -92,9 +93,13 @@ class Arc:
                               con=lambda v: np.asarray(self.psi(v)),
                               jac=lambda v: np.asarray(self.jac_psi(v)),
                               xl=xl, xu=xu, cl=0., cu=0.)
-        optimizer = mo.OpenSQP(prob, maxiter=500, opt_tol=1e-8, feas_tol=1e-10, turn_off_outputs=True)
+        # warm start: the option seeds BFGS's first update, B_k the first QP (it starts as the identity)
+        optimizer = mo.OpenSQP(prob, maxiter=500, opt_tol=1e-8, feas_tol=1e-10, turn_off_outputs=True,
+                               bfgs_init_lag_hess=self.B)
+        if self.B is not None: optimizer.QN.B_k = self.B
         with contextlib.redirect_stdout(io.StringIO()):  # OpenSQP prints every iteration
             optimizer.solve()
+        self.B = optimizer.QN.B_k
         v = jnp.asarray(optimizer.results["x"])
 
         # local multipliers of L = L_mu + z^T gi + w^T psi. OpenSQP's Lagrangian is f - pi^T c with
