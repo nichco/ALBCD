@@ -1,4 +1,4 @@
-"""examples/jax/ranger2/ranger.py solved with my3.QNC instead of ALBCD.
+"""examples/jax/ranger2/ranger.py solved with my3_tr.QNC instead of ALBCD.
 
 The problem, the subproblems and the solver settings are ranger.py's: an aero subproblem owns [twist_cp,
 htail_rotation, weight_copy] and minimizes the drag of the trimmed wing + htail, a struct subproblem owns
@@ -24,14 +24,13 @@ import jax.numpy as jnp
 import modopt as mo
 import matplotlib.pyplot as plt
 import pyvista as pv
-from scipy.optimize import lsq_linear
 import warnings
 warnings.filterwarnings("ignore")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RANGER2 = os.path.join(HERE, "examples", "jax", "ranger2")
 sys.path.insert(0, RANGER2)
-from my3 import QNC
+from my3_tr import QNC
 from jeometry.plotting import set_view
 from jvlm import panel_pressure
 from jvlm.viz import to_pyvista_mesh
@@ -76,13 +75,11 @@ class Subproblem:
     """
     One subproblem, owning the slice idx of x, in QNC's interface: solve() runs OpenSQP on the subproblem's augmented
     Lagrangian merit function and returns its new variables, phi, and the Jacobians of phi (its own columns) and of the
-    active local constraints; residual() is the gradient of the subproblem's Lagrangian L_mu + w^T hi + z^T gi w.r.t.
-    x[idx] at any x.
+    active local constraints, and the gradient of the merit function at its solution.
 
     Subclasses define idx (the subproblem's slice of x), X_SCALER, C_SCALER, other(x) (what the merit function takes
     from the rest of x), phi(v, other), merit(v, other, y, mu) and local_constraints(v) (hi = 0, or gi <= 0 for the
-    struct subproblem), all in physical units. Local multipliers w and z are those of the constraints scaled by
-    C_SCALER.
+    struct subproblem), all in physical units.
     """
 
     def __init__(self):
@@ -99,7 +96,7 @@ class Subproblem:
 
     def sqp(self, x, y, mu, con, jac, **bounds):
         """OpenSQP on the subproblem's merit function from x's values, subject to con(v) (with cl, cu) and the bounds
-        xl, xu in **bounds; the subproblem's new physical v, OpenSQP's pi and the subproblem's other."""
+        xl, xu in **bounds; the new physical v, the merit function's gradient there and the subproblem's other."""
         v0, other = self.split(x)
         y, mu = jnp.asarray(y), jnp.asarray(mu)
         # jnp.asarray: modopt passes numpy arrays, which jax.jit would compile for separately
@@ -116,34 +113,29 @@ class Subproblem:
         if self.B is not None: optimizer.QN.B_k = self.B
         optimizer.solve()
         self.B = optimizer.QN.B_k
-        # OpenSQP's x is in its scaled variables, and its pi are those of the constraints scaled by C_SCALER
-        return jnp.asarray(optimizer.results['x'] / self.X_SCALER), np.asarray(optimizer.results['pi']), other
+        # its last gradient is at its solution, unless it quit early on a nan or inf: then this evaluates it there
+        optimizer.MF.update_functions_in_cache(['g'], optimizer.results['x'])
+        # OpenSQP's x and gradient are in its scaled variables
+        return jnp.asarray(optimizer.results['x'] / self.X_SCALER), optimizer.MF.cache['g'][1] * self.X_SCALER, other
 
     def local(self, v):
         """the local constraints at v, scaled by C, and their Jacobian w.r.t. v"""
         return self.C * np.array(self.con(v)), self.C[:, None] * np.array(self.jac(v))
 
-    def residual(self, x, y, mu, data, refit=False):
-        v, other = self.split(x)
-        g = np.array(self.grad_merit(v, other, jnp.asarray(y), jnp.asarray(mu)))
-        c, J = self.local(v)
-        if refit:   # the multipliers minimizing the residual at x: w free, z >= 0 on the active gi, 0 elsewhere
-            free = self.equality | (c >= -ACTIVE_TOL)
-            lo = np.where(self.equality, -np.inf, 0.0)[free]
-            lam = lsq_linear(J[free].T, -g, bounds=(lo, np.inf)).x if free.any() else np.zeros(0)
-            self.multipliers = np.zeros(c.size)
-            self.multipliers[free] = lam
-        return g + J.T @ self.multipliers
-
-    def outputs(self, x, v, other, outputs):
-        """QNC's outputs for the subproblem's new v: x, phi, jac_phi (this subproblem's columns), jac_active and hess"""
+    def outputs(self, x, v, grad, other, outputs):
+        """QNC's outputs for the subproblem's new v: x, phi, jac_phi (this subproblem's columns), jac_active, lam_min,
+        local_viol, grad and hess"""
         x_new = np.array(x, dtype=float)
         x_new[self.idx] = np.asarray(v)
         c, J = self.local(v)
         outputs["x"] = x_new
         outputs["phi"] = np.array(self.phi(v, other))   # other is unchanged by this solve: phi at the new x
         outputs["jac_phi"] = np.array(self.jac_phi_v(v, other))
-        outputs["jac_active"] = J[self.equality | (c >= -ACTIVE_TOL)]
+        active = self.equality | (c >= -ACTIVE_TOL)
+        outputs["jac_active"] = J[active]
+        outputs["lam_min"] = np.where(self.equality, -np.inf, 0.0)[active]   # w free, z >= 0
+        outputs["local_viol"] = np.max(np.where(self.equality, np.abs(c), np.maximum(c, 0.0)))
+        outputs["grad"] = grad
         outputs["hess"] = self.X_SCALER[:, None] * self.B * self.X_SCALER   # B is in OpenSQP's scaled variables
 
 
@@ -176,10 +168,8 @@ class AeroSubproblem(Subproblem):
         return jnp.stack([lift - v[-1], CM])
 
     def solve(self, x, y, mu, data, outputs):
-        v, pi, other = self.sqp(x, y, mu, self.con, self.jac, cl=np.zeros(2), cu=np.zeros(2))
-        # OpenSQP's Lagrangian is f - pi^T c, so w = -pi for the equalities hi = 0
-        self.multipliers = -pi
-        self.outputs(x, v, other, outputs)
+        v, grad, other = self.sqp(x, y, mu, self.con, self.jac, cl=np.zeros(2), cu=np.zeros(2))
+        self.outputs(x, v, grad, other, outputs)
 
 
 class StructSubproblem(Subproblem):
@@ -227,11 +217,9 @@ class StructSubproblem(Subproblem):
 
     def solve(self, x, y, mu, data, outputs):
         # OpenSQP gets the stress as its constraint (c <= 0) and the thickness limits as bounds
-        v, pi, other = self.sqp(x, y, mu, self.stress, self.jac_stress,
-                                cl=np.full(1, -np.inf), cu=np.zeros(1), xl=self.XL, xu=self.XU)
-        # OpenSQP's Lagrangian is f - pi^T c with c = [v - xl, xu - v, -stress] >= 0, i.e. c = -gi, so z = pi
-        self.multipliers = pi
-        self.outputs(x, v, other, outputs)
+        v, grad, other = self.sqp(x, y, mu, self.stress, self.jac_stress,
+                                  cl=np.full(1, -np.inf), cu=np.zeros(1), xl=self.XL, xu=self.XU)
+        self.outputs(x, v, grad, other, outputs)
 
 
 subproblems = [AeroSubproblem(), StructSubproblem()]

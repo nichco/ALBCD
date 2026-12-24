@@ -8,10 +8,9 @@ import jax.numpy as jnp
 import modopt as mo
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation, PillowWriter
-from my3 import QNC
+from my3_tr import QNC
 import warnings
 warnings.filterwarnings("ignore")
-from scipy.optimize import lsq_linear
 
 N, s = 3, 24        # arcs, segments
 m = s // N          # segments per arc
@@ -102,31 +101,19 @@ class Arc:
         self.B = optimizer.QN.B_k
         v = jnp.asarray(optimizer.results["x"])
 
-        # local multipliers of L = L_mu + z^T gi + w^T psi. OpenSQP's Lagrangian is f - pi^T c with
-        # c = [psi, v - xl, xu - v], so w = -pi of the equalities and z = pi of the bounds
-        pi = np.asarray(optimizer.results["pi"])
-        n_psi = pi.size - self.jac_gi.shape[0]
-        self.w, self.z = -pi[:n_psi], pi[n_psi:]
+        # OpenSQP's last gradient is at its solution, unless it quit early on a nan or inf: then this evaluates it there
+        optimizer.MF.update_functions_in_cache(["g"], optimizer.results["x"])
 
-        active = np.asarray(gi(v)) >= -1e-8  # active bounds; psi = 0 is always active
+        gi_v, psi_v = np.asarray(gi(v)), np.asarray(self.psi(v))
+        active = gi_v >= -1e-8  # active bounds; psi = 0 is always active
         outputs["x"] = np.asarray(x.at[self.idx].set(v))
         outputs["phi"] = np.asarray(self.phi(v, x))  # the full phi at the new x
         outputs["jac_phi"] = np.asarray(self.jac_phi(v, x))  # (n_phi, nv), this arc's columns
         outputs["jac_active"] = np.vstack([self.jac_gi[active], np.asarray(self.jac_psi(v))])  # (n_active, nv)
         outputs["hess"] = self.B  # (nv, nv), this arc's Lagrangian Hessian (BFGS approximation)
-
-    def residual(self, x, y, mu, data, refit=False):
-        v = x[self.idx]
-        g = np.asarray(self.grad_merit_fun(v, x, y, mu))
-        Jpsi = np.asarray(self.jac_psi(v))
-        if refit:                                   # multipliers minimizing the residual at x
-            act = np.asarray(gi(v)) >= -1e-8
-            A = np.vstack([Jpsi, self.jac_gi[act]])
-            lo = np.r_[np.full(Jpsi.shape[0], -np.inf), np.zeros(act.sum())]   # w free, z >= 0
-            lam = lsq_linear(A.T, -g, bounds=(lo, np.inf)).x if act.any() else np.linalg.lstsq(A.T, -g, rcond=None)[0]
-            self.w = lam[:Jpsi.shape[0]]
-            self.z = np.zeros(self.jac_gi.shape[0]); self.z[act] = lam[Jpsi.shape[0]:]
-        return g + self.jac_gi.T @ self.z + Jpsi.T @ self.w
+        outputs["grad"] = optimizer.MF.cache["g"][1]  # (nv,), the gradient of L_mu at the new v
+        outputs["lam_min"] = np.r_[np.zeros(active.sum()), np.full(psi_v.size, -np.inf)]  # (n_active,), z >= 0, w free
+        outputs["local_viol"] = max(0.0, gi_v.max(), np.abs(psi_v).max())
 
 
 # initial guess: thrust angle swept linearly from 70 to -50 deg over tf = 0.6, states marched
